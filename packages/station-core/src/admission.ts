@@ -90,10 +90,17 @@ export class StationCredentials {
 
   /**
    * Verify an `Authorization: Bearer btm1.<…>` header. `notAfter` bounds
-   * only the first binding; the caller decides what a deadline means for
-   * its session type.
+   * only the first binding for mailbox sessions; room endpoints pass
+   * `{ enforceExpiry: true }` so expired credentials are rejected at the edge.
    */
-  async verifyBearer(header: string | null): Promise<Admission> {
+  async verifyBearer(
+    header: string | null,
+    options?: {
+      readonly enforceExpiry?: boolean;
+      readonly nowSeconds?: number;
+      readonly expectedMailboxId?: Uint8Array;
+    },
+  ): Promise<Admission> {
     const token = header?.startsWith("Bearer ") ? header.slice(7).trim() : "";
     if (!token.startsWith(CREDENTIAL_PREFIX)) return { kind: "bad" };
     const raw = decodeBase64Url(token.slice(CREDENTIAL_PREFIX.length));
@@ -106,23 +113,53 @@ export class StationCredentials {
       raw.slice(16, 24),
     ]);
     if (!equalBytes(expected, raw.slice(24))) return { kind: "bad" };
-    return { kind: "ok", mailboxId, notAfter: Number(notAfter) };
+    const notAfterNum = Number(notAfter);
+    if (options?.enforceExpiry === true) {
+      const nowSeconds = options.nowSeconds ?? Math.floor(Date.now() / 1000);
+      if (!Number.isFinite(notAfterNum) || nowSeconds >= notAfterNum) {
+        return { kind: "bad" };
+      }
+    }
+    if (
+      options?.expectedMailboxId !== undefined &&
+      !equalBytes(mailboxId, options.expectedMailboxId)
+    ) {
+      return { kind: "bad" };
+    }
+    return { kind: "ok", mailboxId, notAfter: notAfterNum };
   }
 
   /**
-   * Verify the operator credential that guards the aggregate-metrics
-   * route: `Authorization: Bearer <station key>` or the metrics-only
-   * key, each in the same base64url encoding `station.mjs init` writes,
-   * compared in constant time. The metrics key admits this route alone
-   * — it cannot mint, bind, claim or revoke.
+   * Verify the admin station key (`Authorization: Bearer <station key>`).
+   * Strictly rejects the read-only metrics key so metrics credentials can
+   * NEVER authorize mutations or room revocation.
    */
-  verifyOperator(header: string | null): boolean {
+  verifyAdmin(header: string | null): boolean {
+    const token = header?.startsWith("Bearer ") ? header.slice(7).trim() : "";
+    const raw = decodeBase64Url(token);
+    if (raw === null) return false;
+    return equalBytes(raw, this.raw());
+  }
+
+  /**
+   * Verify read-only aggregate metrics access (`GET /v1/metrics`): accepts
+   * either the station admin key or the dedicated metrics-only key.
+   */
+  verifyMetrics(header: string | null): boolean {
     const token = header?.startsWith("Bearer ") ? header.slice(7).trim() : "";
     const raw = decodeBase64Url(token);
     if (raw === null) return false;
     if (equalBytes(raw, this.raw())) return true;
     const metrics = this.metrics();
     return metrics !== null && equalBytes(raw, metrics);
+  }
+
+  /**
+   * Verify the operator admin credential. Strictly requires the admin station
+   * key; metrics-only keys are rejected (use `verifyMetrics` for `/v1/metrics`).
+   */
+  verifyOperator(header: string | null): boolean {
+    return this.verifyAdmin(header);
   }
 
   /**

@@ -657,4 +657,107 @@ describe("station.mjs native", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   }, TEST_TIMEOUT);
+
+  it("mints explicit --mailbox invitations, formats sha256: room append digests, and runs room revoke (B-P0-03 / P2-1 / A-P2-11)", async () => {
+    const dir = path.join(tempDir(), "station");
+    await run(["init", "--dir", dir]);
+    await run(["tls", "--dir", dir, "--ip", "127.0.0.1"]);
+    const fixedMailbox = "0123456789abcdef0123456789abcdef";
+    const cred = path.join(dir, "explicit.invitation");
+    const inviteOut = await run(["invite", "--dir", dir, "--mailbox", fixedMailbox, "--out", cred]);
+    expect(inviteOut).toContain(`mailbox ${fixedMailbox}`);
+    const token = fs.readFileSync(cred, "utf8").trim();
+    const raw = Buffer.from(token.slice("btm1.".length), "base64url");
+    expect(raw.subarray(0, 16).toString("hex")).toBe(fixedMailbox);
+
+    const roomHex = "ab".repeat(32);
+    const ctFile = path.join(dir, "event.bin");
+    fs.writeFileSync(ctFile, Buffer.from("encrypted-room-payload"), { mode: 0o600 });
+    const ca = path.join(dir, "tls", "ca.crt");
+    const stationKeyText = fs.readFileSync(path.join(dir, "station.key"), "utf8").trim();
+
+    const captured: { commit: { stateRoot?: string; parentHashes?: string[]; seq?: number } | null; sawRevoke: boolean } = {
+      commit: null,
+      sawRevoke: false,
+    };
+    const server = https.createServer(
+      { key: fs.readFileSync(path.join(dir, "tls", "server.key")), cert: fs.readFileSync(path.join(dir, "tls", "server.crt")) },
+      (req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          const body = Buffer.concat(chunks);
+          if (req.method === "GET" && req.url === `/v1/rooms/${roomHex}/sync`) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                info: { epoch: 0, nextSeq: 0, stateRootHex: "11".repeat(32) },
+                heads: [],
+                commits: [],
+              }),
+            );
+          } else if (req.method === "POST" && req.url === `/v1/rooms/${roomHex}/commits`) {
+            const parsed = JSON.parse(body.toString("utf8")) as {
+              commit: { stateRoot: string; parentHashes: string[]; seq: number };
+            };
+            captured.commit = parsed.commit;
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true, commit: parsed.commit }));
+          } else if (req.method === "POST" && req.url === `/v1/rooms/${roomHex}/revoke`) {
+            if (req.headers.authorization !== `Bearer ${stationKeyText}`) {
+              res.writeHead(401);
+              res.end();
+              return;
+            }
+            captured.sawRevoke = true;
+            res.writeHead(204);
+            res.end();
+          } else {
+            res.writeHead(404);
+            res.end();
+          }
+        });
+      },
+    );
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const url = `https://127.0.0.1:${port}`;
+    try {
+      await run([
+        "room",
+        "append",
+        "--room",
+        roomHex,
+        "--station",
+        url,
+        "--credential-file",
+        cred,
+        "--ca",
+        ca,
+        "--ciphertext-file",
+        ctFile,
+      ]);
+      expect(captured.commit?.stateRoot).toBe(`sha256:${"11".repeat(32)}`);
+      expect(captured.commit?.seq).toBe(0);
+
+      const revokeOut = await run([
+        "room",
+        "revoke",
+        "--room",
+        roomHex,
+        "--station",
+        url,
+        "--dir",
+        dir,
+        "--ca",
+        ca,
+        "--json",
+      ]);
+      expect(captured.sawRevoke).toBe(true);
+      expect(JSON.parse(revokeOut)).toEqual({ ok: true, revoked: roomHex });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, TEST_TIMEOUT);
 });

@@ -49,6 +49,7 @@ interface RoomConfigRequest {
   readonly requireEpochBlindToken?: boolean;
   readonly requireQuorumOnEpochAdvance?: boolean;
   readonly mode?: "patch" | "replace";
+  readonly configEnvelope?: unknown;
 }
 
 function parseOptionalHex32(name: string, hex: string | undefined): Uint8Array | undefined {
@@ -124,7 +125,11 @@ export class BlindRoom extends DurableObject<Env> {
     }
   }
 
-  async configureRoomJson(bodyJson: string): Promise<RoomRpcJsonResult> {
+  async configureRoomJson(
+    bodyJson: string,
+    callerMailboxIdHex?: string,
+    isOperatorAdmin = false,
+  ): Promise<RoomRpcJsonResult> {
     return this.timed("room_config", async () => {
       let input: RoomConfigRequest;
       try {
@@ -164,11 +169,17 @@ export class BlindRoom extends DurableObject<Env> {
             ? { requireQuorumOnEpochAdvance: input.requireQuorumOnEpochAdvance }
             : {}),
           ...(input.mode === "replace" ? { replacePolicy: true } : {}),
+          ...(input.configEnvelope !== undefined ? { configEnvelope: input.configEnvelope } : {}),
+          ...(callerMailboxIdHex !== undefined ? { callerMailboxIdHex } : {}),
+          isOperatorAdmin,
         });
         return { ok: true, status: 200, bodyJson: JSON.stringify(info) };
       } catch (err) {
         const message = err instanceof Error ? err.message : "room configuration rejected";
-        const status = message.includes("revoked") ? 403 : 400;
+        const status =
+          message.includes("revoked") || message.includes("unauthorized") || message.includes("forbidden")
+            ? 403
+            : 400;
         return {
           ok: false,
           status,
@@ -176,6 +187,47 @@ export class BlindRoom extends DurableObject<Env> {
         };
       }
     });
+  }
+
+  async advanceEpochJson(bodyJson: string): Promise<RoomRpcJsonResult> {
+    return this.timed("room_epoch", async () => {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(bodyJson);
+      } catch {
+        return {
+          ok: false,
+          status: 400,
+          bodyJson: JSON.stringify({ ok: false, error: "invalid JSON body" }),
+        };
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return {
+          ok: false,
+          status: 400,
+          bodyJson: JSON.stringify({ ok: false, error: "epoch transition body must be a JSON object" }),
+        };
+      }
+      const rec = parsed as Record<string, unknown>;
+      const envelope = rec.envelope ?? rec;
+      const outcome = await this.store.advanceEpoch({
+        envelope,
+        ...(typeof rec.epochAuthKeyHex === "string" ? { epochAuthKeyHex: rec.epochAuthKeyHex } : {}),
+      });
+      if (!outcome.ok) {
+        const status = outcome.failure === "epoch-mismatch" ? 409 : 403;
+        return {
+          ok: false,
+          status,
+          bodyJson: JSON.stringify({ ok: false, failure: outcome.failure, error: outcome.reason }),
+        };
+      }
+      return { ok: true, status: 200, bodyJson: JSON.stringify({ ok: true, info: outcome.info }) };
+    });
+  }
+
+  async getBlobBytes(cid: string): Promise<Uint8Array | null> {
+    return this.timed("room_blob", () => this.store.getBlob(cid));
   }
 
   async appendPactiumCommitJson(bodyJson: string): Promise<RoomRpcJsonResult> {
@@ -283,13 +335,33 @@ export class BlindRoom extends DurableObject<Env> {
 
   async syncStateJson(): Promise<string> {
     return this.timed("room_sync", async () => {
-      const [info, heads, commits, latestSnapshot] = await Promise.all([
+      const [
+        info,
+        heads,
+        commits,
+        latestSnapshot,
+        binaryEvents,
+        latestBinarySnapshot,
+        snapshotHeaderChain,
+      ] = await Promise.all([
         this.store.info(),
         this.store.getPactiumHeads(),
         this.store.listPactiumHeadCommits(),
         this.store.getLatestPactiumSnapshot(),
+        this.store.listBinaryEventsSummary(),
+        this.store.getLatestBinarySnapshotMeta(),
+        this.store.getSnapshotHeaderChain(),
       ]);
-      return JSON.stringify({ info, heads, commits, latestSnapshot });
+      return JSON.stringify({
+        info,
+        heads,
+        commits,
+        latestSnapshot,
+        binaryHeads: info.headHashesHex,
+        binaryEvents,
+        latestBinarySnapshot,
+        snapshotHeaderChain,
+      });
     });
   }
 

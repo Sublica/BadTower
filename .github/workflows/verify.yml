@@ -30,10 +30,10 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - name: Install the published cordinary-client 0.2.0
+      - name: Install the published cordinary-client 0.3.0
         run: |
           rustup toolchain install 1.95.0 --profile minimal
-          cargo +1.95.0 install cordinary-client --version 0.2.0 --locked \
+          cargo +1.95.0 install cordinary-client --version 0.3.0 --locked \
             --root "$RUNNER_TEMP/cordinary"
       - name: Run two-endpoint interop against a local Station
         env:

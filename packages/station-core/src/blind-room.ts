@@ -27,6 +27,7 @@ import {
   createBlindCommitmentPolicy,
   createPactium,
   decodeStrictStandardBase64,
+  encodeStandardBase64,
   hexToBytes,
   hmacSha256Bytes,
   parseStrictCanonicalJson,
@@ -57,7 +58,12 @@ export const ROOM_ID_BYTES = 32;
 export const MAX_ROOM_PARENTS = 16;
 export const MAX_ROOM_EVENT_BYTES = 524_288;
 export const MAX_ROOM_SNAPSHOT_BYTES = 2_097_152;
+export const MAX_ENVELOPE_SIGNATURES = 64;
 export const ZERO_ROOT_32 = new Uint8Array(32);
+
+export const ENVELOPE_DOMAIN_SNAPSHOT_LEGACY = "pactium.snapshot.v1";
+export const ENVELOPE_DOMAIN_EPOCH_TRANSITION = "pactium.v1.epoch-transition";
+export const ENVELOPE_DOMAIN_ROOM_CONFIG = "pactium.v1.room-config";
 
 const D_DAG_EVENT_HASH = utf8Encode("PACTIUM-V1/DAG/EVENT\0");
 const D_SNAPSHOT_NEXT_STATE = utf8Encode("PACTIUM-V1/SNAPSHOT/NEXT-STATE-ROOT\0");
@@ -66,7 +72,10 @@ const SCOPE = "blind-room";
 const SEQ_SCOPE = "blind-room:seq";
 const META_KEY = "meta";
 const SNAPSHOT_KEY = "latest-snapshot";
+const SNAPSHOT_CHAIN_KEY = "snapshot-header-chain";
 const EVENT_PREFIX = "event:";
+const ANCHOR_PREFIX = "anchor:";
+const MAX_SNAPSHOT_HEADER_CHAIN = 256;
 
 function padSeq(seq: number): string {
   return String(Math.max(0, Math.floor(seq))).padStart(12, "0");
@@ -106,6 +115,32 @@ export interface BlindRoomConfigInput {
   readonly requireQuorumOnEpochAdvance?: boolean;
   /** Set true to replace the room policy from defaults instead of merging omitted fields. */
   readonly replacePolicy?: boolean;
+  /** Optional `pactium.v1.room-config` envelope signed by existing quorum for re-configuration. */
+  readonly configEnvelope?: unknown;
+  /** Authenticated bearer mailbox id hex (scopes non-quorum genesis ownership). */
+  readonly callerMailboxIdHex?: string;
+  /** True ONLY when authorized by the station admin key (never metrics or user bearer). */
+  readonly isOperatorAdmin?: boolean;
+}
+
+export interface SnapshotTransitionHeaderRecord {
+  readonly epoch: number;
+  readonly prevStateRoot: number[];
+  readonly deltaMerkleRoot: number[];
+  readonly nextStateRoot: number[];
+  readonly snapshotCid: number[];
+  readonly deltaCids: number[][];
+  readonly envelope?: unknown;
+}
+
+export interface BinaryRoomEventSummary {
+  readonly deliverySequence: number;
+  readonly eventHashHex: string;
+  readonly epoch: number;
+  readonly parentHashesHex: readonly string[];
+  readonly payloadCidHex: string;
+  readonly blobCid: string;
+  readonly stateRootHex: string;
 }
 
 export interface StoredBinaryRoomEvent {
@@ -161,6 +196,7 @@ export interface BlindRoomInfo {
   readonly revoked: boolean;
   readonly roomIdHex: string | null;
   readonly epoch: number;
+  readonly nextSeq: number;
   readonly stateRootHex: string;
   readonly headHashesHex: readonly string[];
   readonly eventCount: number;
@@ -207,6 +243,7 @@ interface PersistedRoomMeta {
   readonly headHashesHex: string[];
   readonly writeTokenKeyHex: string | null;
   readonly epochAuthKeyHex: string | null;
+  readonly ownerMailboxIdHex?: string | null;
   readonly policy: ProofPolicyConfig | null;
   readonly trackedBlobBytes: number;
 }
@@ -376,6 +413,76 @@ function parseByteArray32(raw: unknown): Uint8Array | null {
   return null;
 }
 
+function matchesExpectedDomain(
+  actual: string,
+  expected?: string | readonly string[],
+): boolean {
+  if (expected === undefined) return true;
+  return typeof expected === "string" ? actual === expected : expected.includes(actual);
+}
+
+function normalizeQuorumPolicyFromEnvelope(raw: unknown): QuorumPolicyConfig | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const rawSigners = obj.eligibleSigners;
+  if (!Array.isArray(rawSigners) || rawSigners.length === 0 || rawSigners.length > MAX_ENVELOPE_SIGNATURES) {
+    return null;
+  }
+  const minSigners = obj.minSigners;
+  if (
+    typeof minSigners !== "number" ||
+    !Number.isInteger(minSigners) ||
+    minSigners < 1 ||
+    minSigners > rawSigners.length
+  ) {
+    return null;
+  }
+  const mode =
+    obj.mode === "single" || obj.mode === "roles" || obj.mode === "threshold"
+      ? obj.mode
+      : minSigners > 1
+        ? "threshold"
+        : "single";
+  const seen = new Set<string>();
+  const eligibleSigners: EligibleSigner[] = [];
+  for (const item of rawSigners) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.keyId !== "string" || rec.keyId.length === 0 || seen.has(rec.keyId)) {
+      return null;
+    }
+    seen.add(rec.keyId);
+    let pubkeyB64: string | null = null;
+    if (typeof rec.pubkey === "string" && rec.pubkey.length > 0) {
+      const decoded = decodeStrictStandardBase64(rec.pubkey);
+      if (decoded !== null && decoded.length === 2592) {
+        pubkeyB64 = rec.pubkey;
+      }
+    } else if (typeof rec.pubkeyHex === "string" && /^[0-9a-f]{5184}$/u.test(rec.pubkeyHex)) {
+      pubkeyB64 = encodeStandardBase64(hexToBytes(rec.pubkeyHex));
+    }
+    if (pubkeyB64 === null) return null;
+    const roles = Array.isArray(rec.roles)
+      ? rec.roles.filter((r): r is string => typeof r === "string")
+      : [];
+    eligibleSigners.push({
+      keyId: rec.keyId,
+      alg: PACTIUM_SIGNATURE_ALGORITHM,
+      pubkey: pubkeyB64,
+      ...(roles.length > 0 ? { roles } : {}),
+    });
+  }
+  const requiredRoles = Array.isArray(obj.requiredRoles)
+    ? obj.requiredRoles.filter((r): r is string => typeof r === "string")
+    : undefined;
+  return {
+    mode,
+    minSigners,
+    eligibleSigners,
+    ...(requiredRoles !== undefined && requiredRoles.length > 0 ? { requiredRoles } : {}),
+  };
+}
+
 /**
  * Verifies a wrapped-core ML-DSA-87 `SignedEnvelope` (`{ v: 1, cryptoSuite, domain, core, signatures }`)
  * or flat Pactium `SignedEnvelope` using pure-TS `pactium` (`verifyMlDsa87` + strict JCS).
@@ -383,8 +490,8 @@ function parseByteArray32(raw: unknown): Uint8Array | null {
 function verifyWrappedOrFlatEnvelope(
   rawJson: Uint8Array,
   quorumPolicy: QuorumPolicyConfig | null,
-  expectedDomain?: string,
-): { ok: true; core: Record<string, unknown>; verifiedKeyIds: string[] } | { ok: false; reason: string } {
+  expectedDomain?: string | readonly string[],
+): { ok: true; core: Record<string, unknown>; domain: string; verifiedKeyIds: string[] } | { ok: false; reason: string } {
   let parsed: unknown;
   try {
     parsed = parseStrictCanonicalJson(utf8Decode(rawJson));
@@ -408,11 +515,15 @@ function verifyWrappedOrFlatEnvelope(
     if (obj.v !== ENVELOPE_VERSION_V1 || obj.cryptoSuite !== PACTIUM_CRYPTO_SUITE) {
       return { ok: false, reason: "unsupported envelope version or cryptoSuite" };
     }
-    if (expectedDomain !== undefined && obj.domain !== expectedDomain) {
+    if (!matchesExpectedDomain(obj.domain, expectedDomain)) {
       return { ok: false, reason: `unexpected envelope domain ${obj.domain}` };
     }
-    if (!Array.isArray(obj.signatures) || obj.signatures.length === 0 || obj.signatures.length > 4) {
-      return { ok: false, reason: "envelope must carry 1..4 signatures" };
+    if (
+      !Array.isArray(obj.signatures) ||
+      obj.signatures.length === 0 ||
+      obj.signatures.length > MAX_ENVELOPE_SIGNATURES
+    ) {
+      return { ok: false, reason: `envelope must carry 1..${MAX_ENVELOPE_SIGNATURES} signatures` };
     }
     let signingInput: Uint8Array;
     try {
@@ -481,22 +592,35 @@ function verifyWrappedOrFlatEnvelope(
         return { ok: false, reason: `required role ${role} missing` };
       }
     }
-    return { ok: true, core: obj.core as Record<string, unknown>, verifiedKeyIds };
+    return { ok: true, core: obj.core as Record<string, unknown>, domain: obj.domain, verifiedKeyIds };
   }
 
   // Path B: Pactium flat SignedEnvelope
   if (quorumPolicy && quorumPolicy.eligibleSigners.length > 0) {
-    const res = verifyQuorumEnvelope(
-      obj as Parameters<typeof verifyQuorumEnvelope>[0],
-      quorumPolicy,
-      { domain: expectedDomain ?? ENVELOPE_DOMAINS.blindCommit },
-    );
-    if (!res.ok) return { ok: false, reason: res.reason };
-    return {
-      ok: true,
-      core: res.core as Record<string, unknown>,
-      verifiedKeyIds: res.satisfiedSigners.map((s) => s.keyId),
-    };
+    const domainsToTry: readonly string[] =
+      expectedDomain === undefined
+        ? [ENVELOPE_DOMAINS.blindCommit]
+        : typeof expectedDomain === "string"
+          ? [expectedDomain]
+          : expectedDomain;
+    let lastReason = "flat envelope verification failed";
+    for (const dom of domainsToTry) {
+      const res = verifyQuorumEnvelope(
+        obj as Parameters<typeof verifyQuorumEnvelope>[0],
+        quorumPolicy,
+        { domain: dom },
+      );
+      if (res.ok) {
+        return {
+          ok: true,
+          core: res.core as Record<string, unknown>,
+          domain: dom,
+          verifiedKeyIds: res.satisfiedSigners.map((s) => s.keyId),
+        };
+      }
+      lastReason = res.reason;
+    }
+    return { ok: false, reason: lastReason };
   }
   return { ok: false, reason: "flat envelope requires configured eligibleSigners policy" };
 }
@@ -562,18 +686,19 @@ export class BlindRoomStore {
     return this.pactiumInstance;
   }
 
-  private verifyBinaryToken(
-    meta: PersistedRoomMeta,
+  private verifyBinaryTokenWithKey(
+    roomIdHex: string,
+    writeTokenKeyHex: string | null,
     epoch: number,
     stateRoot: Uint8Array,
     candidate: Uint8Array,
   ): boolean {
     if (candidate.length !== 32 || isAllZero(candidate)) return false;
-    if (meta.writeTokenKeyHex === null) return true;
-    const key = hexToBytes(meta.writeTokenKeyHex);
+    if (writeTokenKeyHex === null) return true;
+    const key = hexToBytes(writeTokenKeyHex);
     const input = concatBytes(
       this.binaryTokenDomain,
-      utf8Encode(meta.roomIdHex),
+      utf8Encode(roomIdHex),
       new Uint8Array([0]),
       u64be(epoch),
       stateRoot,
@@ -582,10 +707,30 @@ export class BlindRoomStore {
     return constantTimeBytesEqual(expected, candidate);
   }
 
+  private verifyBinaryToken(
+    meta: PersistedRoomMeta,
+    epoch: number,
+    stateRoot: Uint8Array,
+    candidate: Uint8Array,
+  ): boolean {
+    return this.verifyBinaryTokenWithKey(
+      meta.roomIdHex,
+      meta.writeTokenKeyHex,
+      epoch,
+      stateRoot,
+      candidate,
+    );
+  }
+
   /**
    * Configure or initialize a blind room with parameterized Pactium policy
    * (`blind_commitment` + `hash_dag` + `t-of-n` quorum + `snapshotPolicy`)
    * and optional one-way epoch write-auth keys (ZERO decryption keys).
+   *
+   * Re-configuring an already-initialized room with an active `quorumPolicy`
+   * requires a valid `pactium.v1.room-config` envelope signed by the existing
+   * quorum (or explicit operator admin key recovery), preventing arbitrary
+   * station bearers from hijacking room policy (`Carbon P0-1`).
    */
   async configure(input: BlindRoomConfigInput): Promise<BlindRoomInfo> {
     if (input.roomId.length !== ROOM_ID_BYTES) {
@@ -596,29 +741,112 @@ export class BlindRoomStore {
     if (existing?.revoked) {
       throw new Error("room is revoked");
     }
-    const stateRoot = input.stateRoot ?? (existing ? hexToBytes(existing.stateRootHex) : ZERO_ROOT_32);
+
+    let signedEpoch = input.epoch;
+    let signedWriteTokenKeyHex =
+      input.writeTokenKey !== undefined ? bytesToHex(input.writeTokenKey) : undefined;
+    let signedQuorumPolicy = input.quorumPolicy;
+    let signedStateRoot = input.stateRoot;
+
+    if (existing !== null && existing.initialized) {
+      const existingQuorum = existing.policy?.quorumPolicy ?? null;
+      const hasActiveQuorum = existingQuorum !== null && existingQuorum.eligibleSigners.length > 0;
+      if (hasActiveQuorum) {
+        if (input.configEnvelope !== undefined) {
+          const envBytes =
+            input.configEnvelope instanceof Uint8Array
+              ? input.configEnvelope
+              : utf8Encode(JSON.stringify(input.configEnvelope));
+          const verified = verifyWrappedOrFlatEnvelope(
+            envBytes,
+            existingQuorum,
+            ENVELOPE_DOMAIN_ROOM_CONFIG,
+          );
+          if (!verified.ok) {
+            throw new Error(`room reconfiguration unauthorized: ${verified.reason}`);
+          }
+          if (verified.core.roomId !== roomIdHex) {
+            throw new Error("room reconfiguration unauthorized: roomId mismatch");
+          }
+          if (verified.core.prevEpoch !== existing.epoch) {
+            throw new Error("room reconfiguration unauthorized: prevEpoch mismatch");
+          }
+          const nextEp = verified.core.nextEpoch;
+          if (
+            typeof nextEp !== "number" ||
+            !Number.isInteger(nextEp) ||
+            (nextEp !== existing.epoch && nextEp !== existing.epoch + 1)
+          ) {
+            throw new Error("room reconfiguration unauthorized: invalid nextEpoch");
+          }
+          if (input.epoch !== undefined && input.epoch !== nextEp) {
+            throw new Error("room reconfiguration unauthorized: epoch disagrees with signed envelope");
+          }
+          signedEpoch = nextEp;
+          if (typeof verified.core.writeTokenKeyHex === "string") {
+            if (!HEX_64.test(verified.core.writeTokenKeyHex) || isAllZero(hexToBytes(verified.core.writeTokenKeyHex))) {
+              throw new Error("room reconfiguration unauthorized: invalid signed writeTokenKeyHex");
+            }
+            if (signedWriteTokenKeyHex !== undefined && signedWriteTokenKeyHex !== verified.core.writeTokenKeyHex) {
+              throw new Error("room reconfiguration unauthorized: writeTokenKeyHex disagrees with signed envelope");
+            }
+            signedWriteTokenKeyHex = verified.core.writeTokenKeyHex;
+          }
+          if (verified.core.quorumPolicy !== undefined) {
+            const parsedQuorum = normalizeQuorumPolicyFromEnvelope(verified.core.quorumPolicy);
+            if (parsedQuorum === null) {
+              throw new Error("room reconfiguration unauthorized: invalid signed quorumPolicy");
+            }
+            signedQuorumPolicy = parsedQuorum;
+          }
+          if (typeof verified.core.stateRootHex === "string" && HEX_64.test(verified.core.stateRootHex)) {
+            signedStateRoot = hexToBytes(verified.core.stateRootHex);
+          }
+        } else if (input.isOperatorAdmin !== true) {
+          throw new Error(
+            "room reconfiguration unauthorized: quorum-signed pactium.v1.room-config envelope required",
+          );
+        }
+      } else if (
+        existing.ownerMailboxIdHex &&
+        input.callerMailboxIdHex &&
+        existing.ownerMailboxIdHex !== input.callerMailboxIdHex &&
+        input.isOperatorAdmin !== true
+      ) {
+        throw new Error("room reconfiguration unauthorized: bearer does not own room");
+      }
+    }
+
+    const stateRoot =
+      signedStateRoot ?? (existing ? hexToBytes(existing.stateRootHex) : ZERO_ROOT_32);
     if (stateRoot.length !== 32) throw new Error("stateRoot must be 32 bytes");
     const policy = defaultPolicy(
       roomIdHex,
-      input,
+      {
+        ...input,
+        ...(signedQuorumPolicy !== undefined ? { quorumPolicy: signedQuorumPolicy } : {}),
+      },
       input.replacePolicy === true ? undefined : (existing?.policy ?? undefined),
     );
     const nextMeta: PersistedRoomMeta = {
       roomIdHex,
       initialized: true,
       revoked: false,
-      epoch: input.epoch ?? existing?.epoch ?? 0,
+      epoch: signedEpoch ?? existing?.epoch ?? 0,
       stateRootHex: bytesToHex(stateRoot),
       nextSeq: existing?.nextSeq ?? 1,
+      ...(existing?.firstSeq !== undefined ? { firstSeq: existing.firstSeq } : {}),
+      ...(existing?.eventCount !== undefined ? { eventCount: existing.eventCount } : {}),
       headHashesHex: existing?.headHashesHex ?? [],
       writeTokenKeyHex:
-        input.writeTokenKey !== undefined
-          ? bytesToHex(input.writeTokenKey)
+        signedWriteTokenKeyHex !== undefined
+          ? signedWriteTokenKeyHex
           : (existing?.writeTokenKeyHex ?? null),
       epochAuthKeyHex:
         input.epochAuthKey !== undefined
           ? bytesToHex(input.epochAuthKey)
           : (existing?.epochAuthKeyHex ?? null),
+      ownerMailboxIdHex: existing?.ownerMailboxIdHex ?? input.callerMailboxIdHex ?? null,
       policy,
       trackedBlobBytes: existing?.trackedBlobBytes ?? 0,
     };
@@ -629,15 +857,109 @@ export class BlindRoomStore {
   }
 
   /**
-   * Admit a client's binary `HELLO` on this room. Auto-initializes an
-   * unconfigured room on first valid non-zero blind token; when a
-   * `writeTokenKey` is configured, strictly verifies HMAC-SHA256.
+   * Atomically advances the room from `epoch` to `epoch + 1` using a
+   * `prevEpoch` quorum-signed `pactium.v1.epoch-transition` envelope,
+   * rotating `writeTokenKeyHex` and `quorumPolicy.eligibleSigners` so
+   * revoked members lose trust immediately and rotated peers never deadlock
+   * `ROOM_HELLO` (`Carbon P0-2`).
+   */
+  async advanceEpoch(input: {
+    envelope: unknown;
+    epochAuthKeyHex?: string;
+  }): Promise<
+    | { ok: true; info: BlindRoomInfo }
+    | { ok: false; failure: BlindRoomFailureClass; reason: string }
+  > {
+    const meta = await this.loadMeta();
+    if (meta === null || !meta.initialized || meta.revoked) {
+      return { ok: false, failure: "invalid-request", reason: "room unavailable" };
+    }
+    const envBytes =
+      input.envelope instanceof Uint8Array
+        ? input.envelope
+        : utf8Encode(JSON.stringify(input.envelope));
+    const verified = verifyWrappedOrFlatEnvelope(
+      envBytes,
+      meta.policy?.quorumPolicy ?? null,
+      ENVELOPE_DOMAIN_EPOCH_TRANSITION,
+    );
+    if (!verified.ok) {
+      return { ok: false, failure: "invalid-proof", reason: verified.reason };
+    }
+    const core = verified.core;
+    if (core.roomId !== meta.roomIdHex) {
+      return { ok: false, failure: "invalid-proof", reason: "epoch transition roomId mismatch" };
+    }
+    if (core.prevEpoch !== meta.epoch || core.nextEpoch !== meta.epoch + 1) {
+      return {
+        ok: false,
+        failure: "epoch-mismatch",
+        reason: `epoch transition must advance strictly from ${meta.epoch} to ${meta.epoch + 1}`,
+      };
+    }
+    const rawNextWtk =
+      typeof core.nextWriteTokenKeyHex === "string"
+        ? core.nextWriteTokenKeyHex
+        : typeof core.writeTokenKeyHex === "string"
+          ? core.writeTokenKeyHex
+          : null;
+    if (rawNextWtk === null || !HEX_64.test(rawNextWtk) || isAllZero(hexToBytes(rawNextWtk))) {
+      return {
+        ok: false,
+        failure: "invalid-proof",
+        reason: "epoch transition requires valid non-zero nextWriteTokenKeyHex",
+      };
+    }
+    let nextPolicy = meta.policy;
+    const rawNextQuorum = core.nextQuorumPolicy ?? core.quorumPolicy;
+    if (rawNextQuorum !== undefined) {
+      const normalized = normalizeQuorumPolicyFromEnvelope(rawNextQuorum);
+      if (normalized === null) {
+        return {
+          ok: false,
+          failure: "invalid-proof",
+          reason: "invalid nextQuorumPolicy in epoch transition envelope",
+        };
+      }
+      nextPolicy = defaultPolicy(meta.roomIdHex, { quorumPolicy: normalized }, meta.policy ?? undefined);
+    }
+    let nextEpochAuthKeyHex = meta.epochAuthKeyHex;
+    const rawNextEak =
+      typeof core.nextEpochAuthKeyHex === "string"
+        ? core.nextEpochAuthKeyHex
+        : typeof core.epochAuthKeyHex === "string"
+          ? core.epochAuthKeyHex
+          : input.epochAuthKeyHex;
+    if (typeof rawNextEak === "string" && HEX_64.test(rawNextEak)) {
+      nextEpochAuthKeyHex = rawNextEak;
+    }
+
+    const updatedMeta: PersistedRoomMeta = {
+      ...meta,
+      epoch: meta.epoch + 1,
+      writeTokenKeyHex: rawNextWtk,
+      epochAuthKeyHex: nextEpochAuthKeyHex,
+      policy: nextPolicy,
+    };
+    await this.saveMeta(updatedMeta);
+    if (nextPolicy !== null) {
+      this.pactiumInstance = createPactium({ storage: this.storage, policy: nextPolicy });
+      this.pactiumPolicyId = nextPolicy.policyId;
+    }
+    return { ok: true, info: await this.info() };
+  }
+
+  /**
+   * Admit a client's binary `HELLO` on this room. NEVER overwrites or
+   * downgrades an already-configured room; when a `writeTokenKey` is
+   * configured, strictly verifies epoch and HMAC-SHA256.
    */
   async admitHello(input: {
     roomId: Uint8Array;
     epoch: number;
     stateRoot: Uint8Array;
     blindToken: Uint8Array;
+    callerMailboxIdHex?: string;
   }): Promise<
     | { ok: true; epoch: number; headHashes: Uint8Array[]; stateRoot: Uint8Array }
     | { ok: false; failure: BlindRoomFailureClass; reason: string }
@@ -665,6 +987,7 @@ export class BlindRoomStore {
         headHashesHex: [],
         writeTokenKeyHex: null,
         epochAuthKeyHex: null,
+        ownerMailboxIdHex: input.callerMailboxIdHex ?? null,
         policy,
         trackedBlobBytes: 0,
       };
@@ -672,6 +995,13 @@ export class BlindRoomStore {
     } else {
       if (meta.roomIdHex !== roomIdHex) {
         return { ok: false, failure: "invalid-request", reason: "room id mismatch" };
+      }
+      if (meta.writeTokenKeyHex !== null && input.epoch !== meta.epoch) {
+        return {
+          ok: false,
+          failure: "epoch-mismatch",
+          reason: `hello epoch ${input.epoch} != configured epoch ${meta.epoch}`,
+        };
       }
       if (!this.verifyBinaryToken(meta, input.epoch, input.stateRoot, input.blindToken)) {
         return { ok: false, failure: "invalid-blind-token", reason: "blind write token verification failed" };
@@ -687,9 +1017,9 @@ export class BlindRoomStore {
 
   /**
    * Append one opaque encrypted room event through the binary Hash-DAG lane.
-   * Verifies epoch, blind write token, parent linkage, optional ML-DSA-87
-   * quorum envelope, capacity, and stores encrypted bytes opaquely in
-   * `PactiumStoragePort`.
+   * Verifies epoch, blind write token, parent linkage (including durable
+   * snapshot anchors), claim-bound ML-DSA-87 quorum envelopes, capacity, and
+   * stores encrypted bytes opaquely in `PactiumStoragePort`.
    */
   async appendBinaryEvent(input: {
     epoch: number;
@@ -720,36 +1050,152 @@ export class BlindRoomStore {
     if (input.epoch < meta.epoch) {
       return { ok: false, failure: "epoch-mismatch", reason: `epoch ${input.epoch} < current ${meta.epoch}` };
     }
-    if (epochAdvanced) {
-      const requireQuorum = meta.policy?.blindCommitment?.requireQuorumOnEpochAdvance ?? true;
-      if (requireQuorum && input.pactiumEnvelopeJson === undefined) {
-        return { ok: false, failure: "invalid-proof", reason: "epoch advance requires quorum SignedEnvelope" };
-      }
+    if (epochAdvanced && input.epoch !== meta.epoch + 1) {
+      return {
+        ok: false,
+        failure: "epoch-mismatch",
+        reason: `epoch advance must be strictly monotonic (${meta.epoch} -> ${meta.epoch + 1})`,
+      };
     }
 
-    if (!this.verifyBinaryToken(meta, input.epoch, currentStateRoot, input.blindToken)) {
-      return { ok: false, failure: "invalid-blind-token", reason: "invalid epoch blind write token" };
-    }
+    const payloadCidHex = bytesToHex(input.payloadCid);
+    const incomingSortedParents = [...new Set(input.parentHashes.map(bytesToHex))].sort();
 
     let nextWriteTokenKeyHex = meta.writeTokenKeyHex;
     let nextEpochAuthKeyHex = meta.epochAuthKeyHex;
-    if (input.pactiumEnvelopeJson !== undefined) {
-      const verified = verifyWrappedOrFlatEnvelope(
-        input.pactiumEnvelopeJson,
-        meta.policy?.quorumPolicy ?? null,
-      );
-      if (!verified.ok) {
-        return { ok: false, failure: "invalid-proof", reason: verified.reason };
+    let nextPolicy = meta.policy;
+
+    if (epochAdvanced) {
+      const requireQuorum =
+        (meta.policy?.blindCommitment?.requireQuorumOnEpochAdvance ?? true) ||
+        (meta.policy?.quorumPolicy?.eligibleSigners.length ?? 0) > 0 ||
+        meta.writeTokenKeyHex !== null;
+      if (requireQuorum && input.pactiumEnvelopeJson === undefined) {
+        return {
+          ok: false,
+          failure: "invalid-proof",
+          reason: "epoch advance requires pactium.v1.epoch-transition quorum envelope",
+        };
       }
-      if (epochAdvanced) {
-        const wtk = verified.core.writeTokenKeyHex;
-        if (typeof wtk === "string" && HEX_64.test(wtk)) nextWriteTokenKeyHex = wtk;
-        const eak = verified.core.epochAuthKeyHex;
-        if (typeof eak === "string" && HEX_64.test(eak)) nextEpochAuthKeyHex = eak;
+      if (input.pactiumEnvelopeJson !== undefined) {
+        const verified = verifyWrappedOrFlatEnvelope(
+          input.pactiumEnvelopeJson,
+          meta.policy?.quorumPolicy ?? null,
+          ENVELOPE_DOMAIN_EPOCH_TRANSITION,
+        );
+        if (!verified.ok) {
+          return { ok: false, failure: "invalid-proof", reason: verified.reason };
+        }
+        const core = verified.core;
+        if (core.roomId !== meta.roomIdHex) {
+          return { ok: false, failure: "invalid-proof", reason: "epoch transition roomId mismatch" };
+        }
+        if (core.prevEpoch !== meta.epoch || core.nextEpoch !== input.epoch) {
+          return { ok: false, failure: "invalid-proof", reason: "epoch transition prevEpoch/nextEpoch mismatch" };
+        }
+        if (core.payloadCid !== undefined) {
+          const expectedCid = String(core.payloadCid).replace(/^cid:sha256:/, "");
+          if (expectedCid !== payloadCidHex) {
+            return { ok: false, failure: "invalid-proof", reason: "epoch transition payloadCid mismatch" };
+          }
+        }
+        if (Array.isArray(core.parentHashes)) {
+          const coreParents = core.parentHashes
+            .map((h) => String(h).replace(/^sha256:/, ""))
+            .sort();
+          if (!sameSortedStrings(coreParents, incomingSortedParents)) {
+            return { ok: false, failure: "invalid-proof", reason: "epoch transition parentHashes mismatch" };
+          }
+        }
+        const rawNextWtk =
+          typeof core.nextWriteTokenKeyHex === "string"
+            ? core.nextWriteTokenKeyHex
+            : typeof core.writeTokenKeyHex === "string"
+              ? core.writeTokenKeyHex
+              : null;
+        if (rawNextWtk !== null) {
+          if (!HEX_64.test(rawNextWtk) || isAllZero(hexToBytes(rawNextWtk))) {
+            return { ok: false, failure: "invalid-proof", reason: "invalid nextWriteTokenKeyHex" };
+          }
+          nextWriteTokenKeyHex = rawNextWtk;
+        } else if (meta.writeTokenKeyHex !== null) {
+          return {
+            ok: false,
+            failure: "invalid-proof",
+            reason: "epoch transition must rotate writeTokenKeyHex on configured room",
+          };
+        }
+        const rawNextEak =
+          typeof core.nextEpochAuthKeyHex === "string"
+            ? core.nextEpochAuthKeyHex
+            : typeof core.epochAuthKeyHex === "string"
+              ? core.epochAuthKeyHex
+              : null;
+        if (rawNextEak !== null && HEX_64.test(rawNextEak)) {
+          nextEpochAuthKeyHex = rawNextEak;
+        }
+        const rawNextQuorum = core.nextQuorumPolicy ?? core.quorumPolicy;
+        if (rawNextQuorum !== undefined) {
+          const normalized = normalizeQuorumPolicyFromEnvelope(rawNextQuorum);
+          if (normalized === null) {
+            return { ok: false, failure: "invalid-proof", reason: "invalid rotated nextQuorumPolicy" };
+          }
+          nextPolicy = defaultPolicy(
+            meta.roomIdHex,
+            { quorumPolicy: normalized },
+            meta.policy ?? undefined,
+          );
+        }
+      }
+
+      // Accept blind token derived from either prevEpoch writeTokenKey or the
+      // quorum-authorized nextWriteTokenKey for the transition frame.
+      const prevTokenOk = this.verifyBinaryTokenWithKey(
+        meta.roomIdHex,
+        meta.writeTokenKeyHex,
+        meta.epoch,
+        currentStateRoot,
+        input.blindToken,
+      );
+      const nextTokenOk = this.verifyBinaryTokenWithKey(
+        meta.roomIdHex,
+        nextWriteTokenKeyHex,
+        input.epoch,
+        currentStateRoot,
+        input.blindToken,
+      );
+      if (!prevTokenOk && !nextTokenOk) {
+        return { ok: false, failure: "invalid-blind-token", reason: "invalid epoch transition blind write token" };
+      }
+    } else {
+      if (!this.verifyBinaryToken(meta, input.epoch, currentStateRoot, input.blindToken)) {
+        return { ok: false, failure: "invalid-blind-token", reason: "invalid epoch blind write token" };
+      }
+      if (input.pactiumEnvelopeJson !== undefined) {
+        const verified = verifyWrappedOrFlatEnvelope(
+          input.pactiumEnvelopeJson,
+          meta.policy?.quorumPolicy ?? null,
+          [ENVELOPE_DOMAINS.blindCommit, ENVELOPE_DOMAINS.envelope],
+        );
+        if (!verified.ok) {
+          return { ok: false, failure: "invalid-proof", reason: verified.reason };
+        }
+        if (verified.core.roomId !== undefined && verified.core.roomId !== meta.roomIdHex) {
+          return { ok: false, failure: "invalid-proof", reason: "envelope roomId mismatch" };
+        }
+        if (verified.core.epoch !== undefined && verified.core.epoch !== input.epoch) {
+          return { ok: false, failure: "invalid-proof", reason: "envelope epoch mismatch" };
+        }
+        if (verified.core.payloadCid !== undefined) {
+          const expectedCid = String(verified.core.payloadCid).replace(/^cid:sha256:/, "");
+          if (expectedCid !== payloadCidHex) {
+            return { ok: false, failure: "invalid-proof", reason: "envelope payloadCid mismatch" };
+          }
+        }
       }
     }
 
-    // Verify causal Hash-DAG parent linkage via O(1) indexed hash lookup (no full-table scan).
+    // Verify causal Hash-DAG parent linkage via O(1) indexed hash & anchor lookup.
     const parentSet = new Set<string>();
     const currentEventCount = meta.eventCount ?? (meta.nextSeq > 1 ? 1 : 0);
     const hasExistingEvents = currentEventCount > 0 || meta.headHashesHex.length > 0;
@@ -772,7 +1218,8 @@ export class BlindRoomStore {
       const existsInHeads = meta.headHashesHex.includes(hex);
       if (!existsInHeads) {
         const existsInEvents = (await this.getEventIndexByHash(hex)) !== null;
-        if (!existsInEvents) {
+        const existsInAnchors = existsInEvents || (await this.hasAnchor(hex));
+        if (!existsInAnchors) {
           return {
             ok: false,
             failure: "fork-or-parent-conflict",
@@ -842,9 +1289,14 @@ export class BlindRoomStore {
       headHashesHex: updatedHeads,
       writeTokenKeyHex: nextWriteTokenKeyHex,
       epochAuthKeyHex: nextEpochAuthKeyHex,
+      policy: nextPolicy,
       trackedBlobBytes: meta.trackedBlobBytes + addedBytes,
     };
     await this.saveMeta(updatedMeta);
+    if (nextPolicy !== null && nextPolicy !== meta.policy) {
+      this.pactiumInstance = createPactium({ storage: this.storage, policy: nextPolicy });
+      this.pactiumPolicyId = nextPolicy.policyId;
+    }
 
     return {
       ok: true,
@@ -921,6 +1373,10 @@ export class BlindRoomStore {
     }
     const rec = proofObj as Record<string, unknown>;
 
+    const coveredPayloadCids = new Set<string>();
+    let headerDeltaCids: number[][] = [];
+    let headerEnvelope: unknown = undefined;
+
     if (rec.kind === "pactium.snapshot-proof") {
       // Full Pactium SnapshotProof verification via PactiumCore
       const res = await this.pactiumFor(meta).commitSnapshot({
@@ -933,6 +1389,14 @@ export class BlindRoomStore {
           failure: "invalid-proof",
           reason: res.failures.map((f) => f.code).join(", ") || "pactium snapshot proof rejected",
         };
+      }
+      if (Array.isArray(rec.deltas)) {
+        for (const d of rec.deltas) {
+          if (d && typeof d === "object" && typeof (d as Record<string, unknown>).payloadCid === "string") {
+            const rawCid = String((d as Record<string, unknown>).payloadCid).replace(/^cid:sha256:/, "");
+            if (HEX_64.test(rawCid)) coveredPayloadCids.add(rawCid);
+          }
+        }
       }
     } else {
       // Binary SnapshotConsistencyProof verification
@@ -959,7 +1423,9 @@ export class BlindRoomStore {
         const cid = parseByteArray32(item);
         if (!cid) return { ok: false, failure: "invalid-proof", reason: "invalid deltaCid entry" };
         deltaCids.push(cid);
+        coveredPayloadCids.add(bytesToHex(cid));
       }
+      headerDeltaCids = deltaCids.map((c) => [...c]);
       const computedDeltaRoot = computeBinaryMerkleRoot(deltaCids);
       if (!constantTimeBytesEqual(computedDeltaRoot, input.deltaMerkleRoot)) {
         return { ok: false, failure: "invalid-proof", reason: "deltaMerkleRoot mismatch" };
@@ -976,7 +1442,11 @@ export class BlindRoomStore {
       const requireSig = meta.policy?.snapshotPolicy.requireQuorumSignature ?? false;
       if (rec.envelope !== null && rec.envelope !== undefined) {
         const envBytes = utf8Encode(JSON.stringify(rec.envelope));
-        const verified = verifyWrappedOrFlatEnvelope(envBytes, meta.policy?.quorumPolicy ?? null);
+        const verified = verifyWrappedOrFlatEnvelope(
+          envBytes,
+          meta.policy?.quorumPolicy ?? null,
+          [ENVELOPE_DOMAINS.snapshot, ENVELOPE_DOMAIN_SNAPSHOT_LEGACY],
+        );
         if (!verified.ok) {
           return { ok: false, failure: "invalid-proof", reason: verified.reason };
         }
@@ -992,6 +1462,7 @@ export class BlindRoomStore {
         ) {
           return { ok: false, failure: "invalid-proof", reason: "snapshot envelope core mismatches proof roots" };
         }
+        headerEnvelope = rec.envelope;
       } else if (requireSig) {
         return { ok: false, failure: "invalid-proof", reason: "snapshot quorum signature required by policy" };
       }
@@ -1012,31 +1483,56 @@ export class BlindRoomStore {
       return { ok: false, failure: "payload-too-large", reason: "room capacity exceeded" };
     }
 
+    // Persist ciphertext & proof blobs BEFORE mutating snapshot index or metadata (A-P0-07).
     const snapBlob = await this.storage.putBlock(input.encryptedSnapshot, {
       kind: "blind-room-snapshot",
     });
     const proofBlob = await this.storage.putBlock(input.pactiumProofJson, {
       kind: "blind-room-snapshot-proof",
     });
+    const snapshotHeadHex = bytesToHex(input.snapshotCid);
     const snapIndex: PersistedSnapshotIndex = {
       epoch: input.epoch,
       prevStateRootHex: bytesToHex(input.prevStateRoot),
       deltaMerkleRootHex: bytesToHex(input.deltaMerkleRoot),
       nextStateRootHex: bytesToHex(input.nextStateRoot),
-      snapshotCidHex: bytesToHex(input.snapshotCid),
+      snapshotCidHex: snapshotHeadHex,
       blobCid: String(snapBlob.cid),
       blobByteLength: input.encryptedSnapshot.length,
       proofBlobCid: String(proofBlob.cid),
       proofByteLength: input.pactiumProofJson.length,
     };
-    await this.storage.putProtocolObject(SCOPE, SNAPSHOT_KEY, snapIndex);
-    this.meter?.rowsWritten("submit", 1);
 
-    // Prune folded intermediate events + unreferenced ciphertext blocks when
-    // snapshotPolicy.pruneIntermediateDeltas is enabled, and sweep superseded snapshot blocks.
+    // Persist durable snapshot anchor so concurrent/subsequent commits referencing
+    // `snapshotCidHex` as parent NEVER fail with `missing parent` (Carbon P0-3).
+    await this.storage.putProtocolObject(SCOPE, `${ANCHOR_PREFIX}${snapshotHeadHex}`, {
+      epoch: input.epoch,
+      nextStateRootHex: snapIndex.nextStateRootHex,
+    });
+
+    // Append lightweight signed SnapshotTransitionHeader to header chain retained across blob GCs.
+    const existingChain = await this.getSnapshotHeaderChain();
+    const newHeader: SnapshotTransitionHeaderRecord = {
+      epoch: input.epoch,
+      prevStateRoot: [...input.prevStateRoot],
+      deltaMerkleRoot: [...input.deltaMerkleRoot],
+      nextStateRoot: [...input.nextStateRoot],
+      snapshotCid: [...input.snapshotCid],
+      deltaCids: headerDeltaCids,
+      ...(headerEnvelope !== undefined ? { envelope: headerEnvelope } : {}),
+    };
+    const nextChain = [...existingChain, newHeader].slice(-MAX_SNAPSHOT_HEADER_CHAIN);
+    await this.storage.putProtocolObject(SCOPE, SNAPSHOT_CHAIN_KEY, nextChain);
+    await this.storage.putProtocolObject(SCOPE, SNAPSHOT_KEY, snapIndex);
+    this.meter?.rowsWritten("submit", 3);
+
+    // Safe causal pruning (Astra A-P0-04 + Carbon P0-3): prune ONLY events whose
+    // payloadCid is covered by the snapshot frontier (`coveredPayloadCids`),
+    // NEVER blindly deleting concurrent uncompacted events!
     let prunedEvents = 0;
     let reclaimedTrackedBytes = 0;
     const retainBlockCids = new Set<string>([snapIndex.blobCid, snapIndex.proofBlobCid]);
+    const remainingEvents: PersistedEventIndex[] = [];
 
     if (prevSnapIndex !== null) {
       if (prevSnapIndex.blobCid !== snapIndex.blobCid) {
@@ -1051,47 +1547,33 @@ export class BlindRoomStore {
       }
     }
 
-    if (shouldPrune) {
-      const eventKeys = await this.listEventKeys();
-      for (const key of eventKeys) {
-        const idx = (await this.storage.getProtocolObject(
-          SCOPE,
-          key,
-          null,
-        )) as PersistedEventIndex | null;
-        if (idx !== null) {
+    const eventKeys = await this.listEventKeys();
+    for (const key of eventKeys) {
+      const idx = (await this.storage.getProtocolObject(
+        SCOPE,
+        key,
+        null,
+      )) as PersistedEventIndex | null;
+      if (idx === null) continue;
+      const isCovered = shouldPrune && coveredPayloadCids.has(idx.payloadCidHex);
+      if (isCovered) {
+        reclaimedTrackedBytes +=
+          idx.blobByteLength ??
+          Number((await this.storage.getBlock(idx.blobCid))?.byteLength ?? 0);
+        if (idx.envelopeBlobCid !== undefined) {
           reclaimedTrackedBytes +=
-            idx.blobByteLength ??
-            Number((await this.storage.getBlock(idx.blobCid))?.byteLength ?? 0);
-          if (idx.envelopeBlobCid !== undefined) {
-            reclaimedTrackedBytes +=
-              idx.envelopeByteLength ??
-              Number((await this.storage.getBlock(idx.envelopeBlobCid))?.byteLength ?? 0);
-          }
+            idx.envelopeByteLength ??
+            Number((await this.storage.getBlock(idx.envelopeBlobCid))?.byteLength ?? 0);
         }
         if (this.storage.deleteProtocolObject) {
           await this.storage.deleteProtocolObject(SCOPE, key);
+          await this.storage.deleteProtocolObject(SEQ_SCOPE, padSeq(idx.deliverySequence));
           prunedEvents += 1;
         }
-      }
-      const seqKeys = await this.listSeqKeys();
-      for (const seqKey of seqKeys) {
-        if (this.storage.deleteProtocolObject) {
-          await this.storage.deleteProtocolObject(SEQ_SCOPE, seqKey);
-        }
-      }
-    } else {
-      const eventKeys = await this.listEventKeys();
-      for (const key of eventKeys) {
-        const idx = (await this.storage.getProtocolObject(
-          SCOPE,
-          key,
-          null,
-        )) as PersistedEventIndex | null;
-        if (idx !== null) {
-          retainBlockCids.add(idx.blobCid);
-          if (idx.envelopeBlobCid !== undefined) retainBlockCids.add(idx.envelopeBlobCid);
-        }
+      } else {
+        retainBlockCids.add(idx.blobCid);
+        if (idx.envelopeBlobCid !== undefined) retainBlockCids.add(idx.envelopeBlobCid);
+        remainingEvents.push(idx);
       }
     }
 
@@ -1111,14 +1593,29 @@ export class BlindRoomStore {
       await this.storage.reclaimDatabasePages();
     }
 
+    // Preserve concurrent uncompacted branch tips alongside `snapshotHeadHex`.
+    const referencedByRemaining = new Set<string>();
+    let minRemainingSeq = meta.nextSeq;
+    for (const ev of remainingEvents) {
+      if (ev.deliverySequence < minRemainingSeq) minRemainingSeq = ev.deliverySequence;
+      for (const p of ev.parentHashesHex) referencedByRemaining.add(p);
+    }
+    const nextHeadSet = new Set<string>([snapshotHeadHex]);
+    for (const ev of remainingEvents) {
+      if (!referencedByRemaining.has(ev.eventHashHex)) {
+        nextHeadSet.add(ev.eventHashHex);
+      }
+    }
+    const nextHeadsHex = [...nextHeadSet].sort();
+
     const nextTrackedBlobBytes =
       Math.max(0, meta.trackedBlobBytes - reclaimedTrackedBytes) + addedBytes;
-    const snapshotHeadHex = bytesToHex(input.snapshotCid);
     const updatedMeta: PersistedRoomMeta = {
       ...meta,
       stateRootHex: bytesToHex(input.nextStateRoot),
-      headHashesHex: [snapshotHeadHex],
-      ...(shouldPrune ? { firstSeq: meta.nextSeq, eventCount: 0 } : {}),
+      headHashesHex: nextHeadsHex,
+      firstSeq: remainingEvents.length > 0 ? minRemainingSeq : meta.nextSeq,
+      eventCount: remainingEvents.length,
       trackedBlobBytes: nextTrackedBlobBytes,
     };
     await this.saveMeta(updatedMeta);
@@ -1134,7 +1631,7 @@ export class BlindRoomStore {
         encryptedSnapshot: input.encryptedSnapshot.slice(),
         pactiumProofJson: input.pactiumProofJson.slice(),
       },
-      heads: [input.snapshotCid.slice()],
+      heads: nextHeadsHex.map(hexToBytes),
       stateRoot: input.nextStateRoot.slice(),
       prunedEvents,
     };
@@ -1174,6 +1671,18 @@ export class BlindRoomStore {
       const snapBlock = await this.storage.getBlock(snapIndex.blobCid);
       const proofBlock = await this.storage.getBlock(snapIndex.proofBlobCid);
       if (snapBlock?.bytes && proofBlock?.bytes) {
+        let proofBytes = proofBlock.bytes;
+        const headerChain = await this.getSnapshotHeaderChain();
+        if (headerChain.length > 1) {
+          try {
+            const parsedProof = JSON.parse(utf8Decode(proofBlock.bytes)) as Record<string, unknown>;
+            if (parsedProof && typeof parsedProof === "object" && !Array.isArray(parsedProof) && !("headerChain" in parsedProof)) {
+              proofBytes = utf8Encode(JSON.stringify({ ...parsedProof, headerChain }));
+            }
+          } catch {
+            // Preserve raw proof bytes if non-JSON.
+          }
+        }
         snapshot = {
           epoch: snapIndex.epoch,
           prevStateRoot: hexToBytes(snapIndex.prevStateRootHex),
@@ -1181,7 +1690,7 @@ export class BlindRoomStore {
           nextStateRoot: hexToBytes(snapIndex.nextStateRootHex),
           snapshotCid: hexToBytes(snapIndex.snapshotCidHex),
           encryptedSnapshot: snapBlock.bytes,
-          pactiumProofJson: proofBlock.bytes,
+          pactiumProofJson: proofBytes,
         };
       }
     }
@@ -1437,6 +1946,13 @@ export class BlindRoomStore {
         ],
       };
     }
+    const pactium = this.pactiumFor(meta);
+    const existingCommit = await pactium.getDagCommit(meta.roomIdHex, input.commit.commitHash);
+    if (existingCommit !== null) {
+      // Idempotent duplicate commit: never inflate trackedBlobBytes (Astra A-P1-23).
+      const heads = await pactium.getDagHeads(meta.roomIdHex);
+      return { ok: true, commit: existingCommit, heads, failures: [] };
+    }
     if (!this.checkCapacity(meta, input.ciphertext.byteLength)) {
       return {
         ok: false,
@@ -1445,17 +1961,19 @@ export class BlindRoomStore {
         failures: [{ protocol: "pactium.v1", layer: "blind-room", code: "room_capacity_exceeded", severity: "error" }],
       };
     }
+    // Persist ciphertext blob BEFORE committing Pactium DAG state (Astra A-P0-07).
+    await this.storage.putBlock(input.ciphertext, { kind: "blind-room-pactium-event" });
     const authKey = input.epochAuthKey ?? (meta.epochAuthKeyHex ? hexToBytes(meta.epochAuthKeyHex) : undefined);
-    const res = await this.pactiumFor(meta).appendBlindCommit({
+    const res = await pactium.appendBlindCommit({
       commit: input.commit,
       ...(authKey !== undefined ? { epochAuthKey: authKey } : {}),
     });
     if (!res.ok) return res;
-    await this.storage.putBlock(input.ciphertext, { kind: "blind-room-pactium-event" });
     this.meter?.rowsWritten("submit", 1);
     const updatedMeta: PersistedRoomMeta = {
       ...meta,
       epoch: Math.max(meta.epoch, input.commit.epoch),
+      nextSeq: Math.max(meta.nextSeq, input.commit.seq + 1),
       trackedBlobBytes: meta.trackedBlobBytes + input.ciphertext.byteLength,
     };
     await this.saveMeta(updatedMeta);
@@ -1506,10 +2024,28 @@ export class BlindRoomStore {
     const pactium = this.pactiumFor(meta);
     const prevSnapshot = await pactium.getLatestSnapshot(meta.roomIdHex);
     const shouldPrune = meta.policy?.snapshotPolicy.pruneIntermediateDeltas ?? true;
+    if (!shouldPrune && !this.checkCapacity(meta, input.snapshotCiphertext.byteLength)) {
+      return {
+        ok: false,
+        prunedCommitHashes: [],
+        failures: [{ protocol: "pactium.v1", layer: "blind-room", code: "room_capacity_exceeded", severity: "error" }],
+      };
+    }
+    if (shouldPrune && input.snapshotCiphertext.byteLength > this.capacityBytes()) {
+      return {
+        ok: false,
+        prunedCommitHashes: [],
+        failures: [{ protocol: "pactium.v1", layer: "blind-room", code: "room_capacity_exceeded", severity: "error" }],
+      };
+    }
     const commitsBefore = shouldPrune ? await pactium.listDagCommits(meta.roomIdHex) : [];
     const bytesByHash = new Map<string, number>();
     for (const c of commitsBefore) bytesByHash.set(c.commitHash, c.payloadBytes);
 
+    // Persist snapshot ciphertext blob BEFORE committing Pactium snapshot state (Astra A-P0-07).
+    const snapBlock = await this.storage.putBlock(input.snapshotCiphertext, {
+      kind: "blind-room-pactium-snapshot",
+    });
     const res = await pactium.commitSnapshot({
       proof: input.proof,
       ...(input.deltas !== undefined ? { deltas: input.deltas } : {}),
@@ -1519,9 +2055,6 @@ export class BlindRoomStore {
       ...(input.now !== undefined ? { now: input.now } : {}),
     });
     if (!res.ok) return res;
-    const snapBlock = await this.storage.putBlock(input.snapshotCiphertext, {
-      kind: "blind-room-pactium-snapshot",
-    });
     this.meter?.rowsWritten("submit", 1);
 
     let reclaimedTrackedBytes = 0;
@@ -1631,6 +2164,48 @@ export class BlindRoomStore {
     return meta?.policy ?? null;
   }
 
+  async getSnapshotHeaderChain(): Promise<readonly SnapshotTransitionHeaderRecord[]> {
+    await this.ensureStorage();
+    const raw = await this.storage.getProtocolObject(SCOPE, SNAPSHOT_CHAIN_KEY, null);
+    return Array.isArray(raw) ? (raw as SnapshotTransitionHeaderRecord[]) : [];
+  }
+
+  async listBinaryEventsSummary(): Promise<readonly BinaryRoomEventSummary[]> {
+    const meta = await this.loadMeta();
+    if (meta === null) return [];
+    const keys = await this.listEventKeys();
+    const out: BinaryRoomEventSummary[] = [];
+    for (const key of keys) {
+      const idx = (await this.storage.getProtocolObject(
+        SCOPE,
+        key,
+        null,
+      )) as PersistedEventIndex | null;
+      if (idx !== null) {
+        out.push({
+          deliverySequence: idx.deliverySequence,
+          eventHashHex: idx.eventHashHex,
+          epoch: idx.epoch,
+          parentHashesHex: idx.parentHashesHex,
+          payloadCidHex: idx.payloadCidHex,
+          blobCid: idx.blobCid,
+          stateRootHex: idx.stateRootHex,
+        });
+      }
+    }
+    out.sort((a, b) => a.deliverySequence - b.deliverySequence);
+    return out;
+  }
+
+  async getLatestBinarySnapshotMeta(): Promise<PersistedSnapshotIndex | null> {
+    await this.ensureStorage();
+    return (await this.storage.getProtocolObject(
+      SCOPE,
+      SNAPSHOT_KEY,
+      null,
+    )) as PersistedSnapshotIndex | null;
+  }
+
   async info(): Promise<BlindRoomInfo> {
     const meta = await this.loadMeta();
     if (meta === null) {
@@ -1639,6 +2214,7 @@ export class BlindRoomStore {
         revoked: false,
         roomIdHex: null,
         epoch: 0,
+        nextSeq: 0,
         stateRootHex: bytesToHex(ZERO_ROOT_32),
         headHashesHex: [],
         eventCount: 0,
@@ -1653,6 +2229,7 @@ export class BlindRoomStore {
       revoked: meta.revoked,
       roomIdHex: meta.roomIdHex,
       epoch: meta.epoch,
+      nextSeq: meta.nextSeq,
       stateRootHex: meta.stateRootHex,
       headHashesHex: meta.headHashesHex,
       eventCount,
@@ -1670,6 +2247,12 @@ export class BlindRoomStore {
         await this.storage.deleteProtocolObject(SCOPE, key);
       }
     }
+    const anchorKeys = await this.listAnchorKeys();
+    for (const anchorKey of anchorKeys) {
+      if (this.storage.deleteProtocolObject) {
+        await this.storage.deleteProtocolObject(SCOPE, anchorKey);
+      }
+    }
     const seqKeys = await this.listSeqKeys();
     for (const seqKey of seqKeys) {
       if (this.storage.deleteProtocolObject) {
@@ -1678,6 +2261,7 @@ export class BlindRoomStore {
     }
     if (this.storage.deleteProtocolObject) {
       await this.storage.deleteProtocolObject(SCOPE, SNAPSHOT_KEY);
+      await this.storage.deleteProtocolObject(SCOPE, SNAPSHOT_CHAIN_KEY);
       if (existing !== null && this.storage.listProtocolObjectKeys) {
         const dagScope = `core:dag-commit:${existing.roomIdHex}`;
         const dagKeys = await this.storage.listProtocolObjectKeys(dagScope);
@@ -1717,14 +2301,25 @@ export class BlindRoomStore {
       headHashesHex: [],
       writeTokenKeyHex: null,
       epochAuthKeyHex: null,
+      ownerMailboxIdHex: null,
       policy: null,
       trackedBlobBytes: 0,
     });
-    this.meter?.rowsWritten("revoke", keys.length + seqKeys.length + 1);
+    this.meter?.rowsWritten("revoke", keys.length + seqKeys.length + anchorKeys.length + 1);
   }
 
   async close(): Promise<void> {
     await this.storage.close();
+  }
+
+  private async hasAnchor(hashHex: string): Promise<boolean> {
+    return (await this.storage.getProtocolObject(SCOPE, `${ANCHOR_PREFIX}${hashHex}`, null)) !== null;
+  }
+
+  private async listAnchorKeys(): Promise<string[]> {
+    if (!this.storage.listProtocolObjectKeys) return [];
+    const all = await this.storage.listProtocolObjectKeys(SCOPE);
+    return all.filter((k) => k.startsWith(ANCHOR_PREFIX));
   }
 
   private async getEventIndexByHash(hashHex: string): Promise<PersistedEventIndex | null> {

@@ -34,6 +34,10 @@ export {
 export type { NativeMailbox } from "./native";
 export {
   BlindRoomStore,
+  ENVELOPE_DOMAIN_EPOCH_TRANSITION,
+  ENVELOPE_DOMAIN_ROOM_CONFIG,
+  ENVELOPE_DOMAIN_SNAPSHOT_LEGACY,
+  MAX_ENVELOPE_SIGNATURES,
   MAX_ROOM_EVENT_BYTES,
   MAX_ROOM_PARENTS,
   MAX_ROOM_SNAPSHOT_BYTES,
@@ -46,11 +50,13 @@ export {
 } from "./blind-room";
 export type {
   BinaryAppendOutcome,
+  BinaryRoomEventSummary,
   BinarySnapshotOutcome,
   BlindRoomConfigInput,
   BlindRoomFailureClass,
   BlindRoomInfo,
   BlindRoomStoreOptions,
+  SnapshotTransitionHeaderRecord,
   StoredBinaryRoomEvent,
   StoredBinaryRoomSnapshot,
 } from "./blind-room";

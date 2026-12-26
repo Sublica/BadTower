@@ -16,6 +16,8 @@ export class CborError extends Error {
 }
 
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
+const MAX_SKIP_DEPTH = 16;
+const MAX_SKIP_ITEMS = 4096;
 
 export class CborReader {
   readonly buf: Uint8Array;
@@ -144,8 +146,11 @@ export class CborReader {
     return entries;
   }
 
-  /** Advances past exactly one value without decoding it. */
-  skipValue(): void {
+  /** Advances past exactly one value without decoding it (bounded depth & item budget). */
+  skipValue(depth = 0, budget: { remaining: number } = { remaining: MAX_SKIP_ITEMS }): void {
+    if (depth > MAX_SKIP_DEPTH) throw new CborError("nesting depth exceeds bound");
+    if (budget.remaining <= 0) throw new CborError("item budget exceeded");
+    budget.remaining -= 1;
     const { major, info } = this.head();
     const len = this.argument(info);
     if (major === 2) {
@@ -154,11 +159,13 @@ export class CborReader {
       return;
     }
     if (major === 4) {
-      for (let i = 0; i < len; i += 1) this.skipValue();
+      if (len > budget.remaining) throw new CborError("array exceeds skip budget");
+      for (let i = 0; i < len; i += 1) this.skipValue(depth + 1, budget);
       return;
     }
     if (major === 5) {
-      for (let i = 0; i < len * 2; i += 1) this.skipValue();
+      if (len * 2 > budget.remaining) throw new CborError("map exceeds skip budget");
+      for (let i = 0; i < len * 2; i += 1) this.skipValue(depth + 1, budget);
       return;
     }
     if (major === 0) return;

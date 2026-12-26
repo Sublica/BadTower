@@ -6,12 +6,12 @@
  *
  *   init --dir DIR
  *   check-config --dir DIR [--plan free|paid] [--capacity BYTES]
- *   invite --dir DIR [--bind-within 7d] [--out FILE]
+ *   invite --dir DIR [--mailbox HEX32] [--bind-within 7d] [--out FILE]
  *   metrics-key --dir DIR
  *   revocation-mint --dir DIR --mailbox HEX [--out FILE]
  *   revoke --dir DIR --station URL --mailbox HEX [--ca PEM]
  *   native <version|reserve|submit|claim|settle|capacity> --station URL --credential-file FILE [--ca PEM] ...
- *   room <sync|configure|append|snapshot> --room HEX --station URL --credential-file FILE [--ca PEM] [--json] ...
+ *   room <sync|configure|append|snapshot|revoke> --room HEX --station URL [--credential-file FILE | --dir DIR | --operator-key KEY] [--ca PEM] [--json] ...
  *   tls --dir DIR --ip ADDR [--dns NAME]
  *   cloudflare-deploy --dir DIR [--name WORKER] [--domain NAME]
  *   docker-deploy --ssh HOST --dir DIR --listen IP:PORT [--remote-dir PATH]
@@ -270,7 +270,10 @@ function cmdInvite({ flags }) {
   if (match === null) fail("--bind-within must look like 300s, 30m, 12h, 7d, 4w");
   const unit = { s: 1, m: 60, h: 3600, d: 86400, w: 604800 }[match[2]];
   const key = stationKey(dir);
-  const mailboxId = randomBytes(16);
+  const mailboxId =
+    flags.mailbox !== undefined
+      ? parseHexFixed("mailbox", flags.mailbox, 16)
+      : randomBytes(16);
   const notAfter = Buffer.alloc(8);
   notAfter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 1000) + Number(match[1]) * unit));
   const mac = hmac(key, Buffer.from("btm1"), mailboxId, notAfter);
@@ -855,13 +858,40 @@ async function cmdNative({ flags, rest }) {
   }
 }
 
+function ensureSha256Prefix(name, text) {
+  if (text === undefined) fail(`--${name} required`);
+  const trimmed = String(text).trim().toLowerCase();
+  const hex = trimmed.startsWith("sha256:") ? trimmed.slice("sha256:".length) : trimmed;
+  if (!/^[0-9a-f]{64}$/.test(hex)) {
+    fail(`--${name} must be 64 hex chars (optionally prefixed with sha256:)`);
+  }
+  return `sha256:${hex}`;
+}
+
 async function cmdRoom({ flags, rest }) {
   const op = rest[0];
   if (op === undefined) {
-    fail("usage: station room <sync|configure|append|snapshot> --room HEX --station URL --credential-file FILE [--ca PEM] [--json] ...");
+    fail("usage: station room <sync|configure|append|snapshot|revoke> --room HEX --station URL [--credential-file FILE | --dir DIR | --operator-key KEY] [--ca PEM] [--json] ...");
   }
   const roomId = parseHexFixed("room", flags.room, 32);
   const roomHex = roomId.toString("hex");
+  if (op === "revoke") {
+    const operatorKey =
+      flags["operator-key"] !== undefined
+        ? flags["operator-key"].trim()
+        : flags.dir !== undefined
+          ? readKeyText(path.join(flags.dir, "station.key"))
+          : fail("--dir or --operator-key required for room revoke");
+    const res = await httpsRequest({
+      flags,
+      method: "POST",
+      pathname: `/v1/rooms/${roomHex}/revoke`,
+      headers: { Authorization: `Bearer ${operatorKey}` },
+    });
+    if (res.status !== 204) fail(`room revoke failed with status ${res.status}: ${res.body.toString("utf8")}`);
+    console.log(flags.json ? JSON.stringify({ ok: true, revoked: roomHex }) : `revoked ${roomHex}`);
+    return;
+  }
   const credFile = flags["credential-file"] ?? fail("--credential-file required");
   const token = readCredentialFile(credFile);
   const auth = { Authorization: `Bearer ${token}` };
@@ -908,18 +938,31 @@ async function cmdRoom({ flags, rest }) {
       const { cidForBytes, createBlindCommit } = await import("pactium");
       let epoch = flags.epoch !== undefined ? Number(flags.epoch) : undefined;
       let seq = flags.seq !== undefined ? Number(flags.seq) : undefined;
-      let stateRoot = flags["state-root"] !== undefined ? parseHexFixed("state-root", flags["state-root"], 32).toString("hex") : undefined;
+      let stateRoot = flags["state-root"] !== undefined ? ensureSha256Prefix("state-root", flags["state-root"]) : undefined;
       let parentHashes = Array.isArray(flags.parent)
-        ? flags.parent.map((p) => parseHexFixed("parent", p, 32).toString("hex"))
+        ? flags.parent.map((p) => ensureSha256Prefix("parent", p))
         : undefined;
       if (epoch === undefined || seq === undefined || stateRoot === undefined || parentHashes === undefined) {
         const syncRes = await httpsRequest({ flags, method: "GET", pathname: `/v1/rooms/${roomHex}/sync`, headers: auth });
         if (syncRes.status !== 200) fail(`room sync failed before append with status ${syncRes.status}`);
         const sync = JSON.parse(syncRes.body.toString("utf8"));
         epoch ??= sync.info?.epoch ?? 0;
-        seq ??= sync.info?.nextSeq ?? 0;
-        stateRoot ??= sync.info?.stateRootHex ?? "0".repeat(64);
-        parentHashes ??= Array.isArray(sync.heads) ? sync.heads : [];
+        const headCommits = Array.isArray(sync.commits) ? sync.commits : [];
+        const maxCommitSeq = headCommits.reduce(
+          (max, c) => (typeof c?.seq === "number" ? Math.max(max, c.seq) : max),
+          -1,
+        );
+        seq ??=
+          maxCommitSeq >= 0
+            ? maxCommitSeq + 1
+            : headCommits.length === 0 && (!Array.isArray(sync.heads) || sync.heads.length === 0)
+              ? 0
+              : (sync.info?.nextSeq ?? 0);
+        const rawRoot = sync.info?.stateRootHex ?? "0".repeat(64);
+        stateRoot ??= ensureSha256Prefix("state-root", rawRoot);
+        parentHashes ??= Array.isArray(sync.heads)
+          ? sync.heads.map((h) => ensureSha256Prefix("parent", h))
+          : [];
       }
       const payloadCid = cidForBytes(ciphertext);
       const commit = createBlindCommit({
@@ -952,9 +995,9 @@ async function cmdRoom({ flags, rest }) {
         snapshotCiphertextBase64: ciphertext.toString("base64"),
         ...(Array.isArray(proofPayload.deltas) ? { deltas: proofPayload.deltas } : {}),
         ...(flags["expected-prev-state-root"] !== undefined
-          ? { expectedPrevStateRoot: parseHexFixed("expected-prev-state-root", flags["expected-prev-state-root"], 32).toString("hex") }
+          ? { expectedPrevStateRoot: ensureSha256Prefix("expected-prev-state-root", flags["expected-prev-state-root"]) }
           : proofPayload.expectedPrevStateRoot !== undefined
-            ? { expectedPrevStateRoot: proofPayload.expectedPrevStateRoot }
+            ? { expectedPrevStateRoot: ensureSha256Prefix("expected-prev-state-root", proofPayload.expectedPrevStateRoot) }
             : {}),
       };
       const res = await httpsRequest({

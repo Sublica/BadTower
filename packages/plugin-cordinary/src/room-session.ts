@@ -239,6 +239,7 @@ export class CordinaryRoom {
             outcome: ROOM_OUTCOME.accepted,
             eventHash: outcome.event.eventHash,
             stateRoot: outcome.stateRoot,
+            deliverySequence: outcome.event.deliverySequence,
           });
           this.broadcast(
             {
@@ -296,6 +297,7 @@ export class CordinaryRoom {
             requestId: frame.requestId,
             headHashes: synced.headHashes,
             stateRoot: synced.stateRoot,
+            hasMore: synced.hasMore,
           });
           return;
         }

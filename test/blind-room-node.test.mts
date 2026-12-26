@@ -17,6 +17,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import {
+  ENVELOPE_DOMAIN_ROOM_CONFIG,
   computeBinaryMerkleRoot,
   computeBinaryNextStateRoot,
 } from "@badtower/station-core";
@@ -932,7 +933,22 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
         },
       });
 
-      const patched = await store.configure({ roomId, epoch: 2 });
+      // Unauthorized reconfiguration without quorum-signed room-config envelope MUST fail closed (P0-1).
+      await expect(store.configure({ roomId, epoch: 2 })).rejects.toThrow(/unauthorized/);
+
+      const roomIdHex = bytesToHex(roomId);
+      const patchEnv = signEnvelope({
+        domain: ENVELOPE_DOMAIN_ROOM_CONFIG,
+        core: {
+          v: 1,
+          cryptoSuite: PACTIUM_CRYPTO_SUITE,
+          roomId: roomIdHex,
+          prevEpoch: 1,
+          nextEpoch: 2,
+        },
+        signers: [{ keyId: "s1", publicKey: k1.publicKey, secretKey: k1.secretKey }],
+      });
+      const patched = await store.configure({ roomId, epoch: 2, configEnvelope: patchEnv });
       expect(patched.epoch).toBe(2);
       const patchedPolicy = await store.getPolicy();
       expect(patchedPolicy?.quorumPolicy.mode).toBe("threshold");
@@ -943,11 +959,160 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
       expect(patchedPolicy?.blindCommitment?.requireEpochBlindToken).toBe(true);
       expect(patchedPolicy?.blindCommitment?.requireQuorumOnEpochAdvance).toBe(true);
 
-      const replaced = await store.configure({ roomId, epoch: 3, replacePolicy: true });
+      const replaced = await store.configure({
+        roomId,
+        epoch: 3,
+        replacePolicy: true,
+        isOperatorAdmin: true,
+      });
       expect(replaced.epoch).toBe(3);
       const replacedPolicy = await store.getPolicy();
       expect(replacedPolicy?.quorumPolicy.mode).toBe("single");
       expect(replacedPolicy?.snapshotPolicy?.pruneIntermediateDeltas).toBe(true);
+    } finally {
+      await store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves concurrent uncompacted events, anchors snapshotCid for concurrent appends, and retains SnapshotHeaderChain across compactions (P0-3 / A-P0-04)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "badtower-safe-prune-"));
+    const { store } = createNodeSqliteBlindRoomStore({ dataDir: dir });
+
+    try {
+      const roomId = new Uint8Array(randomBytes(32));
+      const token = new Uint8Array(32).fill(0x55);
+      const r0 = new Uint8Array(32).fill(0x01);
+      await store.configure({
+        roomId,
+        epoch: 0,
+        stateRoot: r0,
+        snapshotPolicy: {
+          enabled: true,
+          requireConsistencyProof: true,
+          requireQuorumSignature: false,
+          pruneIntermediateDeltas: true,
+        },
+      });
+
+      const p1 = new TextEncoder().encode("event-1-compacted");
+      const cid1 = sha256Bytes(p1);
+      const a1 = await store.appendBinaryEvent({
+        epoch: 0,
+        blindToken: token,
+        parentHashes: [],
+        payloadCid: cid1,
+        encryptedEvent: p1,
+      });
+      expect(a1.ok).toBe(true);
+      if (!a1.ok) throw new Error(a1.reason);
+
+      // Concurrent event 2 arrives BEFORE snapshot 1 (which only folds event 1) is committed.
+      const p2 = new TextEncoder().encode("event-2-concurrent-uncompacted");
+      const cid2 = sha256Bytes(p2);
+      const a2 = await store.appendBinaryEvent({
+        epoch: 0,
+        blindToken: token,
+        parentHashes: [a1.event.eventHash],
+        payloadCid: cid2,
+        encryptedEvent: p2,
+      });
+      expect(a2.ok).toBe(true);
+      if (!a2.ok) throw new Error(a2.reason);
+
+      // Snapshot 1 folds ONLY event 1 (cid1). Event 2 MUST NOT be deleted!
+      const s1Blob = new TextEncoder().encode("snapshot-1-blob");
+      const s1Cid = sha256Bytes(s1Blob);
+      const d1Root = computeBinaryMerkleRoot([cid1]);
+      const r1 = computeBinaryNextStateRoot(r0, d1Root, s1Cid);
+      const s1Proof = utf8Encode(
+        JSON.stringify({
+          prevStateRoot: [...r0],
+          deltaMerkleRoot: [...d1Root],
+          nextStateRoot: [...r1],
+          snapshotCid: [...s1Cid],
+          deltaCids: [[...cid1]],
+          envelope: null,
+        }),
+      );
+      const s1Res = await store.commitBinarySnapshot({
+        epoch: 0,
+        blindToken: token,
+        prevStateRoot: r0,
+        deltaMerkleRoot: d1Root,
+        nextStateRoot: r1,
+        snapshotCid: s1Cid,
+        encryptedSnapshot: s1Blob,
+        pactiumProofJson: s1Proof,
+      });
+      expect(s1Res.ok).toBe(true);
+      if (!s1Res.ok) throw new Error(s1Res.reason);
+      expect(s1Res.prunedEvents).toBe(1);
+
+      const syncedAfterS1 = await store.syncBinary({ knownHeads: [], fromEpoch: 0, limit: 16 });
+      expect(syncedAfterS1.events.map((e) => e.deliverySequence)).toEqual([2]);
+      expect(syncedAfterS1.headHashes.map(bytesToHex).sort()).toEqual(
+        [bytesToHex(s1Cid), bytesToHex(a2.event.eventHash)].sort(),
+      );
+
+      // Concurrent Client A appends E3 referencing s1Cid (advancing heads away from s1Cid)...
+      const p3 = new TextEncoder().encode("post-snap-client-a");
+      const cid3 = sha256Bytes(p3);
+      const a3 = await store.appendBinaryEvent({
+        epoch: 0,
+        blindToken: token,
+        parentHashes: [s1Cid],
+        payloadCid: cid3,
+        encryptedEvent: p3,
+      });
+      expect(a3.ok).toBe(true);
+
+      // ...then concurrent Client B ALSO appends E4 referencing s1Cid (durable snapshot anchor!).
+      const p4 = new TextEncoder().encode("post-snap-client-b");
+      const cid4 = sha256Bytes(p4);
+      const a4 = await store.appendBinaryEvent({
+        epoch: 0,
+        blindToken: token,
+        parentHashes: [s1Cid],
+        payloadCid: cid4,
+        encryptedEvent: p4,
+      });
+      expect(a4.ok).toBe(true);
+
+      // Snapshot 2 (R_1 -> R_2) folds remaining events; headerChain retains [H1, H2] across GC!
+      const s2Blob = new TextEncoder().encode("snapshot-2-blob");
+      const s2Cid = sha256Bytes(s2Blob);
+      const d2Root = computeBinaryMerkleRoot([cid2, cid3, cid4]);
+      const r2 = computeBinaryNextStateRoot(r1, d2Root, s2Cid);
+      const s2Proof = utf8Encode(
+        JSON.stringify({
+          prevStateRoot: [...r1],
+          deltaMerkleRoot: [...d2Root],
+          nextStateRoot: [...r2],
+          snapshotCid: [...s2Cid],
+          deltaCids: [[...cid2], [...cid3], [...cid4]],
+          envelope: null,
+        }),
+      );
+      const s2Res = await store.commitBinarySnapshot({
+        epoch: 0,
+        blindToken: token,
+        prevStateRoot: r1,
+        deltaMerkleRoot: d2Root,
+        nextStateRoot: r2,
+        snapshotCid: s2Cid,
+        encryptedSnapshot: s2Blob,
+        pactiumProofJson: s2Proof,
+      });
+      expect(s2Res.ok).toBe(true);
+
+      const syncedAfterS2 = await store.syncBinary({ knownHeads: [], fromEpoch: 0, limit: 16 });
+      expect(syncedAfterS2.snapshot).not.toBeNull();
+      const parsedProof = JSON.parse(new TextDecoder().decode(syncedAfterS2.snapshot!.pactiumProofJson)) as {
+        headerChain?: unknown[];
+      };
+      expect(Array.isArray(parsedProof.headerChain)).toBe(true);
+      expect(parsedProof.headerChain).toHaveLength(2);
     } finally {
       await store.close();
       fs.rmSync(dir, { recursive: true, force: true });

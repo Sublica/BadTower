@@ -32,7 +32,7 @@ export { Mailbox } from "./mailbox";
 export { BlindRoom } from "./room";
 
 const BIND_NOT_AFTER_HEADER = "x-badtower-bind-not-after";
-const ROOM_ROUTE = /^\/v1\/rooms\/([0-9a-f]{64})(?:\/(config|commits|snapshots|sync|revoke))?$/;
+const ROOM_ROUTE = /^\/v1\/rooms\/([0-9a-f]{64})(?:\/(config|epochs|commits|snapshots|sync|revoke|blobs\/(cid:sha256:[0-9a-f]{64})))?$/;
 const MAX_ROOM_CONFIG_JSON_BYTES = 131_072;
 const MAX_ROOM_COMMIT_JSON_BYTES = 1_048_576;
 const MAX_ROOM_SNAPSHOT_JSON_BYTES = 3_145_728;
@@ -81,9 +81,11 @@ function operationFor(method: string, pathname: string): Operation {
     const action = room[2];
     if (action === undefined && method === "GET") return "room_ws";
     if (action === "config" && method === "POST") return "room_config";
+    if (action === "epochs" && method === "POST") return "room_epoch";
     if (action === "commits" && method === "POST") return "room_commit";
     if (action === "snapshots" && method === "POST") return "room_snapshot";
     if (action === "sync" && method === "GET") return "room_sync";
+    if (action !== undefined && action.startsWith("blobs/") && method === "GET") return "room_blob";
     if (action === "revoke" && method === "POST") return "room_revoke";
     return "other";
   }
@@ -124,7 +126,7 @@ export default {
       return secureResponse("ok\n", { headers: { "Content-Type": "text/plain" } });
     }
     if (request.method === "GET" && url.pathname === "/v1/metrics") {
-      if (!admission(env).verifyOperator(request.headers.get("Authorization"))) {
+      if (!admission(env).verifyMetrics(request.headers.get("Authorization"))) {
         return emptyNoStore(401);
       }
       return secureResponse(METRICS.export(plan), {
@@ -145,8 +147,11 @@ export default {
     if (roomMatch !== null) {
       const roomIdHex = roomMatch[1]!;
       const action = roomMatch[2];
+      const blobCid = roomMatch[3];
+      const authHeader = request.headers.get("Authorization");
       if (action === "revoke" && request.method === "POST") {
-        if (!admission(env).verifyOperator(request.headers.get("Authorization"))) {
+        // Strictly admin key only — metrics key MUST NEVER authorize revoke (A-P0-01).
+        if (!admission(env).verifyAdmin(authHeader)) {
           return emptyNoStore(401);
         }
         await env.BLIND_ROOM.getByName(roomIdHex).revoke();
@@ -154,22 +159,30 @@ export default {
       }
       if (action === undefined && request.method === "GET") {
         if (!isRoomUpgrade(request)) return emptyNoStore(400);
-        const seen = await admission(env).verifyBearer(
-          request.headers.get("Authorization"),
-        );
+        const seen = await admission(env).verifyBearer(authHeader, { enforceExpiry: true });
         if (seen.kind === "bad") return emptyNoStore(401);
         const res = await env.BLIND_ROOM.getByName(roomIdHex).fetch(request);
         return res.status === 101 ? res : emptyNoStore(res.status);
       }
-      const seen = await admission(env).verifyBearer(
-        request.headers.get("Authorization"),
-      );
-      if (seen.kind === "bad") return emptyNoStore(401);
       const stub = env.BLIND_ROOM.getByName(roomIdHex);
       if (action === "config" && request.method === "POST") {
+        const isAdmin = admission(env).verifyAdmin(authHeader);
+        const seen = isAdmin
+          ? null
+          : await admission(env).verifyBearer(authHeader, { enforceExpiry: true });
+        if (!isAdmin && seen?.kind === "bad") return emptyNoStore(401);
         const bodyJson = await readJsonText(request, MAX_ROOM_CONFIG_JSON_BYTES);
         if (bodyJson === null) return emptyNoStore(400);
-        const result = await stub.configureRoomJson(bodyJson);
+        const callerMailboxHex = seen?.kind === "ok" ? toHex(seen.mailboxId) : undefined;
+        const result = await stub.configureRoomJson(bodyJson, callerMailboxHex, isAdmin);
+        return rawJsonResponse(result.bodyJson, result.status);
+      }
+      const seen = await admission(env).verifyBearer(authHeader, { enforceExpiry: true });
+      if (seen.kind === "bad") return emptyNoStore(401);
+      if (action === "epochs" && request.method === "POST") {
+        const bodyJson = await readJsonText(request, MAX_ROOM_CONFIG_JSON_BYTES);
+        if (bodyJson === null) return emptyNoStore(400);
+        const result = await stub.advanceEpochJson(bodyJson);
         return rawJsonResponse(result.bodyJson, result.status);
       }
       if (action === "commits" && request.method === "POST") {
@@ -187,6 +200,14 @@ export default {
       if (action === "sync" && request.method === "GET") {
         const bodyJson = await stub.syncStateJson();
         return rawJsonResponse(bodyJson, 200);
+      }
+      if (blobCid !== undefined && request.method === "GET") {
+        const bytes = await stub.getBlobBytes(blobCid);
+        if (bytes === null) return emptyNoStore(404);
+        return secureResponse(bytes, {
+          status: 200,
+          headers: { "Content-Type": "application/octet-stream" },
+        });
       }
       return emptyNoStore(404);
     }

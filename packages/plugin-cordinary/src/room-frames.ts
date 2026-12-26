@@ -90,6 +90,7 @@ export type RoomStationFrame =
       stateRoot?: Uint8Array;
       failureClass?: number;
       retryAfterMs?: number;
+      deliverySequence?: number;
     }
   | {
       kind: "room_event";
@@ -117,6 +118,7 @@ export type RoomStationFrame =
       requestId: number;
       headHashes: Uint8Array[];
       stateRoot: Uint8Array;
+      hasMore?: boolean;
     };
 
 function readMap(buf: Uint8Array): Map<number, Uint8Array> {
@@ -251,7 +253,7 @@ export function decodeRoomStationFrame(buf: Uint8Array): RoomStationFrame {
       };
     }
     case 49: {
-      requireLabels(map, [0, 1, 2, 3, 4, 5, 6]);
+      requireLabels(map, [0, 1, 2, 3, 4, 5, 6, 7]);
       const frame: RoomStationFrame = {
         kind: "room_result",
         requestId: uintField(map, 1, MAX_ROOM_REQUEST_ID),
@@ -261,6 +263,7 @@ export function decodeRoomStationFrame(buf: Uint8Array): RoomStationFrame {
       if (map.has(4)) frame.stateRoot = bytesField(map, 4, 32);
       if (map.has(5)) frame.failureClass = uintField(map, 5, 6);
       if (map.has(6)) frame.retryAfterMs = uintField(map, 6, MAX_ROOM_RETRY_AFTER_MS);
+      if (map.has(7)) frame.deliverySequence = uintField(map, 7);
       return frame;
     }
     case 50: {
@@ -294,12 +297,14 @@ export function decodeRoomStationFrame(buf: Uint8Array): RoomStationFrame {
       };
     }
     case 52: {
-      requireLabels(map, [0, 1, 2, 3]);
+      requireLabels(map, [0, 1, 2, 3, 4]);
+      const hasMore = map.has(4) ? uintField(map, 4, 1) === 1 : false;
       return {
         kind: "room_sync_done",
         requestId: uintField(map, 1, MAX_ROOM_REQUEST_ID),
         headHashes: hash32ArrayField(map, 2),
         stateRoot: bytesField(map, 3, 32),
+        hasMore,
       };
     }
     default:
@@ -400,7 +405,8 @@ export function encodeRoomStationFrame(frame: RoomStationFrame): Uint8Array {
         (frame.eventHash !== undefined ? 1 : 0) +
         (frame.stateRoot !== undefined ? 1 : 0) +
         (frame.failureClass !== undefined ? 1 : 0) +
-        (frame.retryAfterMs !== undefined ? 1 : 0);
+        (frame.retryAfterMs !== undefined ? 1 : 0) +
+        (frame.deliverySequence !== undefined ? 1 : 0);
       writer.mapHeader(3 + extra);
       writer.uint(0); writer.uint(49);
       writer.uint(1); writer.uint(frame.requestId);
@@ -409,6 +415,7 @@ export function encodeRoomStationFrame(frame: RoomStationFrame): Uint8Array {
       if (frame.stateRoot !== undefined) { writer.uint(4); writer.bytes(frame.stateRoot); }
       if (frame.failureClass !== undefined) { writer.uint(5); writer.uint(frame.failureClass); }
       if (frame.retryAfterMs !== undefined) { writer.uint(6); writer.uint(frame.retryAfterMs); }
+      if (frame.deliverySequence !== undefined) { writer.uint(7); writer.uint(frame.deliverySequence); }
       break;
     }
     case "room_event": {
@@ -439,11 +446,12 @@ export function encodeRoomStationFrame(frame: RoomStationFrame): Uint8Array {
       writer.uint(7); writer.bytes(frame.pactiumProofJson);
       break;
     case "room_sync_done":
-      writer.mapHeader(4);
+      writer.mapHeader(5);
       writer.uint(0); writer.uint(52);
       writer.uint(1); writer.uint(frame.requestId);
       writer.uint(2); writeHashArray(writer, frame.headHashes);
       writer.uint(3); writer.bytes(frame.stateRoot);
+      writer.uint(4); writer.uint(frame.hasMore ? 1 : 0);
       break;
   }
   return writer.finish();

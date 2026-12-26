@@ -48,9 +48,9 @@ import {
 
 const stationKey = () => Buffer.from(env.BADTOWER_STATION_KEY, "base64url");
 
-function invite(mailboxId: Buffer): string {
+function invite(mailboxId: Buffer, notAfterSec = Math.floor(Date.now() / 1000) + 3600): string {
   const notAfter = Buffer.alloc(8);
-  notAfter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 1000) + 3600));
+  notAfter.writeBigUInt64BE(BigInt(notAfterSec));
   const mac = createHmac("sha256", stationKey())
     .update(Buffer.concat([Buffer.from("btm1"), mailboxId, notAfter]))
     .digest();
@@ -279,6 +279,7 @@ describe("cordinary.room.v1 BlindRoom Durable Object", () => {
     const r1 = await alice.events.take();
     if (r1.type !== "frame" || r1.data.kind !== "room_result") throw new Error("expected result");
     expect(r1.data.outcome).toBe(ROOM_OUTCOME.accepted);
+    expect(r1.data.deliverySequence).toBe(1);
     const expectedHash1 = computeBinaryDagEventHash(0, 1, [], ev1.payloadCid);
     expect(r1.data.eventHash).toEqual(expectedHash1);
 
@@ -343,7 +344,12 @@ describe("cordinary.room.v1 BlindRoom Durable Object", () => {
     const cDone = await carol.events.take();
     expect(c1.type === "frame" && c1.data.kind === "room_event" && c1.data.deliverySequence === 1).toBe(true);
     expect(c2.type === "frame" && c2.data.kind === "room_event" && c2.data.deliverySequence === 2).toBe(true);
-    expect(cDone.type === "frame" && cDone.data.kind === "room_sync_done" && cDone.data.requestId === 9).toBe(true);
+    expect(
+      cDone.type === "frame" &&
+        cDone.data.kind === "room_sync_done" &&
+        cDone.data.requestId === 9 &&
+        cDone.data.hasMore === false,
+    ).toBe(true);
 
     // 9. Compacted encrypted snapshot with (prevStateRoot, deltaMerkleRoot, nextStateRoot) + 2-of-3 ML-DSA-87 quorum
     const snap = seal(`${SECRET_CANARY}:folded-workcard-snapshot`);
@@ -487,7 +493,114 @@ describe("cordinary.room.v1 BlindRoom Durable Object", () => {
     expect(metricsBody).not.toContain(roomIdHex);
     expect(metricsBody).not.toContain(SECRET_CANARY);
 
-    // 12. Operator room revocation closes all live room sockets with 4001
+    // 11b. A-P0-01: metrics-only key MUST NOT authorize room revocation (strict 401)
+    const metricsRevokeRes = await SELF.fetch(`https://station.test/v1/rooms/${roomIdHex}/revoke`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${env.BADTOWER_METRICS_KEY}` },
+    });
+    expect(metricsRevokeRes.status).toBe(401);
+
+    // 11c. P0-1: expired bearer rejected on room routes & arbitrary bearer cannot hijack /config
+    const expiredBearer = invite(Buffer.from(randomBytes(16)), Math.floor(Date.now() / 1000) - 60);
+    const expiredSyncRes = await SELF.fetch(`https://station.test/v1/rooms/${roomIdHex}/sync`, {
+      headers: { Authorization: `Bearer ${expiredBearer}` },
+    });
+    expect(expiredSyncRes.status).toBe(401);
+
+    const hijackConfigRes = await SELF.fetch(`https://station.test/v1/rooms/${roomIdHex}/config`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${bearerC}`,
+      },
+      body: JSON.stringify({
+        writeTokenKeyHex: bytesToHex(new Uint8Array(32).fill(0xfe)),
+      }),
+    });
+    expect(hijackConfigRes.status).toBe(403);
+
+    // 11d. Unified HTTP /sync & authenticated ciphertext /blobs/:cid read
+    const httpSyncRes = await SELF.fetch(`https://station.test/v1/rooms/${roomIdHex}/sync`, {
+      headers: { Authorization: `Bearer ${bearerA}` },
+    });
+    expect(httpSyncRes.status).toBe(200);
+    const httpSyncBody = (await httpSyncRes.json()) as {
+      latestBinarySnapshot: { blobCid: string } | null;
+      snapshotHeaderChain: unknown[];
+    };
+    expect(httpSyncBody.latestBinarySnapshot).not.toBeNull();
+    expect(httpSyncBody.snapshotHeaderChain).toHaveLength(1);
+    const blobRes = await SELF.fetch(
+      `https://station.test/v1/rooms/${roomIdHex}/blobs/${httpSyncBody.latestBinarySnapshot!.blobCid}`,
+      { headers: { Authorization: `Bearer ${bearerA}` } },
+    );
+    expect(blobRes.status).toBe(200);
+    expect(new Uint8Array(await blobRes.arrayBuffer())).toEqual(snap.blob);
+
+    // 11e. P0-2: Atomic epoch transition via POST /v1/rooms/:id/epochs evicting Carol
+    const writeTokenKey1 = new Uint8Array(randomBytes(32));
+    const epochTransitionEnv = buildWrappedSnapshotEnvelope(
+      "pactium.v1.epoch-transition",
+      {
+        roomId: roomIdHex,
+        prevEpoch: 0,
+        nextEpoch: 1,
+        nextWriteTokenKeyHex: bytesToHex(writeTokenKey1),
+        nextQuorumPolicy: {
+          mode: "threshold",
+          minSigners: 2,
+          eligibleSigners: eligibleSigners.slice(0, 2), // Alice + Bob only; Carol revoked!
+        },
+      },
+      [
+        { keyId: "alice", publicKey: aliceKey.publicKey, secretKey: aliceKey.secretKey },
+        { keyId: "bob", publicKey: bobKey.publicKey, secretKey: bobKey.secretKey },
+      ],
+    );
+    const epochRes = await SELF.fetch(`https://station.test/v1/rooms/${roomIdHex}/epochs`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${bearerA}`,
+      },
+      body: JSON.stringify({ envelope: epochTransitionEnv }),
+    });
+    expect(epochRes.status).toBe(200);
+
+    // After epoch rotation: old key at epoch 0 is rejected (1008); new key at epoch 1 connects cleanly!
+    const staleHello = await connectRoom(roomId, bearerA, 0, nextStateRoot, validToken0);
+    expect(staleHello.first).toEqual({ type: "close", code: 1008 });
+    const validToken1 = deriveRoomBlindToken(writeTokenKey1, roomIdHex, 1, nextStateRoot);
+    const rotatedPeer = await connectRoom(roomId, bearerA, 1, nextStateRoot, validToken1);
+    expect(rotatedPeer.first.type).toBe("frame");
+    rotatedPeer.ws.close();
+
+    // Evicted Carol can no longer contribute to epoch 1 -> 2 quorum!
+    const writeTokenKey2 = new Uint8Array(randomBytes(32));
+    const carolAttemptEnv = buildWrappedSnapshotEnvelope(
+      "pactium.v1.epoch-transition",
+      {
+        roomId: roomIdHex,
+        prevEpoch: 1,
+        nextEpoch: 2,
+        nextWriteTokenKeyHex: bytesToHex(writeTokenKey2),
+      },
+      [
+        { keyId: "alice", publicKey: aliceKey.publicKey, secretKey: aliceKey.secretKey },
+        { keyId: "carol", publicKey: carolKey.publicKey, secretKey: carolKey.secretKey },
+      ],
+    );
+    const carolEpochRes = await SELF.fetch(`https://station.test/v1/rooms/${roomIdHex}/epochs`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${bearerA}`,
+      },
+      body: JSON.stringify({ envelope: carolAttemptEnv }),
+    });
+    expect(carolEpochRes.status).toBe(403);
+
+    // 12. Operator admin room revocation closes all live room sockets with 4001
     const revokeRes = await SELF.fetch(`https://station.test/v1/rooms/${roomIdHex}/revoke`, {
       method: "POST",
       headers: { Authorization: `Bearer ${env.BADTOWER_STATION_KEY}` },
