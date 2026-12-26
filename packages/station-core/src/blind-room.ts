@@ -104,6 +104,8 @@ export interface BlindRoomConfigInput {
   readonly maxPayloadBytes?: number;
   readonly requireEpochBlindToken?: boolean;
   readonly requireQuorumOnEpochAdvance?: boolean;
+  /** Set true to replace the room policy from defaults instead of merging omitted fields. */
+  readonly replacePolicy?: boolean;
 }
 
 export interface StoredBinaryRoomEvent {
@@ -295,32 +297,65 @@ export function computeBinaryNextStateRoot(
   );
 }
 
-function defaultPolicy(roomIdHex: string, input: Partial<BlindRoomConfigInput> = {}): ProofPolicyConfig {
-  const eligible = input.quorumPolicy?.eligibleSigners ?? [];
-  const hasSigners = eligible.length > 0;
-  const quorumPolicy: QuorumPolicyConfig = hasSigners
-    ? input.quorumPolicy!
-    : {
-        mode: "single",
-        minSigners: 1,
-        eligibleSigners: [],
-      };
+function defaultPolicy(
+  roomIdHex: string,
+  input: Partial<BlindRoomConfigInput> = {},
+  existingPolicy?: ProofPolicyConfig,
+): ProofPolicyConfig {
+  const quorumPolicy: QuorumPolicyConfig =
+    input.quorumPolicy !== undefined
+      ? input.quorumPolicy
+      : existingPolicy?.quorumPolicy !== undefined
+        ? existingPolicy.quorumPolicy
+        : {
+            mode: "single",
+            minSigners: 1,
+            eligibleSigners: [],
+          };
+  const hasSigners = quorumPolicy.eligibleSigners.length > 0;
+  const maxDeltasBeforeCompaction =
+    input.snapshotPolicy?.maxDeltasBeforeCompaction ??
+    existingPolicy?.snapshotPolicy?.maxDeltasBeforeCompaction;
   return createBlindCommitmentPolicy({
     policyId: `blind-room:${roomIdHex.slice(0, 16)}`,
     quorumPolicy,
     topologyMode: "hash_dag",
     blindCommitment: {
-      maxPayloadBytes: input.maxPayloadBytes ?? MAX_ROOM_SNAPSHOT_BYTES,
-      requireEpochBlindToken: input.requireEpochBlindToken ?? (input.epochAuthKey !== undefined),
-      requireQuorumOnEpochAdvance: input.requireQuorumOnEpochAdvance ?? hasSigners,
+      maxPayloadBytes:
+        input.maxPayloadBytes ??
+        existingPolicy?.blindCommitment?.maxPayloadBytes ??
+        MAX_ROOM_SNAPSHOT_BYTES,
+      requireEpochBlindToken:
+        input.requireEpochBlindToken ??
+        (input.epochAuthKey !== undefined
+          ? true
+          : (existingPolicy?.blindCommitment?.requireEpochBlindToken ?? false)),
+      requireQuorumOnEpochAdvance:
+        input.requireQuorumOnEpochAdvance ??
+        (input.quorumPolicy !== undefined
+          ? hasSigners
+          : (existingPolicy?.blindCommitment?.requireQuorumOnEpochAdvance ?? hasSigners)),
     },
     snapshotPolicy: {
-      enabled: input.snapshotPolicy?.enabled ?? true,
-      requireConsistencyProof: input.snapshotPolicy?.requireConsistencyProof ?? true,
-      requireQuorumSignature: input.snapshotPolicy?.requireQuorumSignature ?? hasSigners,
-      pruneIntermediateDeltas: input.snapshotPolicy?.pruneIntermediateDeltas ?? true,
-      ...(input.snapshotPolicy?.maxDeltasBeforeCompaction !== undefined
-        ? { maxDeltasBeforeCompaction: input.snapshotPolicy.maxDeltasBeforeCompaction }
+      enabled:
+        input.snapshotPolicy?.enabled ??
+        existingPolicy?.snapshotPolicy?.enabled ??
+        true,
+      requireConsistencyProof:
+        input.snapshotPolicy?.requireConsistencyProof ??
+        existingPolicy?.snapshotPolicy?.requireConsistencyProof ??
+        true,
+      requireQuorumSignature:
+        input.snapshotPolicy?.requireQuorumSignature ??
+        (input.quorumPolicy !== undefined
+          ? hasSigners
+          : (existingPolicy?.snapshotPolicy?.requireQuorumSignature ?? hasSigners)),
+      pruneIntermediateDeltas:
+        input.snapshotPolicy?.pruneIntermediateDeltas ??
+        existingPolicy?.snapshotPolicy?.pruneIntermediateDeltas ??
+        true,
+      ...(maxDeltasBeforeCompaction !== undefined
+        ? { maxDeltasBeforeCompaction }
         : {}),
     },
   });
@@ -563,7 +598,11 @@ export class BlindRoomStore {
     }
     const stateRoot = input.stateRoot ?? (existing ? hexToBytes(existing.stateRootHex) : ZERO_ROOT_32);
     if (stateRoot.length !== 32) throw new Error("stateRoot must be 32 bytes");
-    const policy = defaultPolicy(roomIdHex, input);
+    const policy = defaultPolicy(
+      roomIdHex,
+      input,
+      input.replacePolicy === true ? undefined : (existing?.policy ?? undefined),
+    );
     const nextMeta: PersistedRoomMeta = {
       roomIdHex,
       initialized: true,
@@ -1585,6 +1624,11 @@ export class BlindRoomStore {
     const meta = await this.loadMeta();
     if (meta === null) return null;
     return this.pactiumFor(meta).getLatestSnapshot(meta.roomIdHex);
+  }
+
+  async getPolicy(): Promise<ProofPolicyConfig | null> {
+    const meta = await this.loadMeta();
+    return meta?.policy ?? null;
   }
 
   async info(): Promise<BlindRoomInfo> {

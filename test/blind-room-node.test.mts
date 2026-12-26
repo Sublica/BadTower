@@ -901,4 +901,56 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it("preserves omitted policy fields on partial configure updates and allows explicit replacePolicy (B03)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "badtower-room-patch-"));
+    const { store } = createNodeSqliteBlindRoomStore({ dataDir: dir });
+
+    try {
+      const roomId = new Uint8Array(randomBytes(32));
+      const k1 = generateMlDsa87KeyPair(new Uint8Array(32).fill(0x71));
+      const eligibleSigners: EligibleSigner[] = [
+        { keyId: "s1", alg: PACTIUM_SIGNATURE_ALGORITHM, pubkey: encodeStandardBase64(k1.publicKey), roles: ["member"] },
+      ];
+      await store.configure({
+        roomId,
+        epoch: 1,
+        maxPayloadBytes: 123_456,
+        requireEpochBlindToken: true,
+        requireQuorumOnEpochAdvance: true,
+        quorumPolicy: {
+          mode: "threshold",
+          minSigners: 1,
+          eligibleSigners,
+        },
+        snapshotPolicy: {
+          enabled: true,
+          requireConsistencyProof: true,
+          requireQuorumSignature: true,
+          pruneIntermediateDeltas: false,
+          maxDeltasBeforeCompaction: 42,
+        },
+      });
+
+      const patched = await store.configure({ roomId, epoch: 2 });
+      expect(patched.epoch).toBe(2);
+      const patchedPolicy = await store.getPolicy();
+      expect(patchedPolicy?.quorumPolicy.mode).toBe("threshold");
+      expect(patchedPolicy?.quorumPolicy.minSigners).toBe(1);
+      expect(patchedPolicy?.snapshotPolicy?.pruneIntermediateDeltas).toBe(false);
+      expect(patchedPolicy?.snapshotPolicy?.maxDeltasBeforeCompaction).toBe(42);
+      expect(patchedPolicy?.blindCommitment?.maxPayloadBytes).toBe(123_456);
+      expect(patchedPolicy?.blindCommitment?.requireEpochBlindToken).toBe(true);
+      expect(patchedPolicy?.blindCommitment?.requireQuorumOnEpochAdvance).toBe(true);
+
+      const replaced = await store.configure({ roomId, epoch: 3, replacePolicy: true });
+      expect(replaced.epoch).toBe(3);
+      const replacedPolicy = await store.getPolicy();
+      expect(replacedPolicy?.quorumPolicy.mode).toBe("single");
+      expect(replacedPolicy?.snapshotPolicy?.pruneIntermediateDeltas).toBe(true);
+    } finally {
+      await store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

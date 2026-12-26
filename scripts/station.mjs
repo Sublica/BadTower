@@ -11,6 +11,7 @@
  *   revocation-mint --dir DIR --mailbox HEX [--out FILE]
  *   revoke --dir DIR --station URL --mailbox HEX [--ca PEM]
  *   native <version|reserve|submit|claim|settle|capacity> --station URL --credential-file FILE [--ca PEM] ...
+ *   room <sync|configure|append|snapshot> --room HEX --station URL --credential-file FILE [--ca PEM] [--json] ...
  *   tls --dir DIR --ip ADDR [--dns NAME]
  *   cloudflare-deploy --dir DIR [--name WORKER] [--domain NAME]
  *   docker-deploy --ssh HOST --dir DIR --listen IP:PORT [--remote-dir PATH]
@@ -135,15 +136,30 @@ function privateChild(dir, name) {
   return file;
 }
 
+const BOOLEAN_FLAGS = new Set(["json", "replace"]);
+
 function parseArgs(argv) {
   const flags = {};
   const rest = [];
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i].startsWith("--")) {
       const name = argv[i].slice(2);
+      const eq = name.indexOf("=");
+      if (eq >= 0) {
+        flags[name.slice(0, eq)] = name.slice(eq + 1);
+        continue;
+      }
+      if (BOOLEAN_FLAGS.has(name)) {
+        flags[name] = true;
+        continue;
+      }
       const next = argv[i + 1];
       if (next === undefined || next.startsWith("--")) fail(`--${name} needs a value`);
-      flags[name] = next;
+      if (name === "parent" || name === "sequence") {
+        flags[name] = Array.isArray(flags[name]) ? [...flags[name], next] : [next];
+      } else {
+        flags[name] = next;
+      }
       i += 1;
     } else rest.push(argv[i]);
   }
@@ -738,9 +754,9 @@ function httpsRequest({ flags, method, pathname, headers = {}, body }) {
 
 function parseHexFixed(name, text, bytes) {
   if (text === undefined) fail(`--${name} required`);
-  const trimmed = text.trim();
+  const trimmed = String(text).trim().toLowerCase();
   if (!new RegExp(`^[0-9a-f]{${bytes * 2}}$`).test(trimmed)) {
-    fail(`--${name} must be ${bytes * 2} lowercase hex chars`);
+    fail(`--${name} must be ${bytes * 2} hex chars`);
   }
   return Buffer.from(trimmed, "hex");
 }
@@ -817,14 +833,15 @@ async function cmdNative({ flags, rest }) {
       return;
     }
     case "settle": {
-      const seqs = parseSequenceCsv(flags.sequences);
-      if (seqs.length === 0) fail("--sequences required for settle");
+      const repeated = Array.isArray(flags.sequence) ? flags.sequence.join(",") : "";
+      const seqs = parseSequenceCsv(flags.sequences ?? repeated);
+      if (seqs.length === 0) fail("--sequences (or repeatable --sequence) required for settle");
       const reqBody = Buffer.alloc(1 + seqs.length * 8);
       reqBody[0] = seqs.length;
       seqs.forEach((seq, i) => reqBody.writeBigUInt64BE(seq, 1 + i * 8));
       const res = await httpsRequest({ flags, method: "POST", pathname: "/v1/native/settle", headers: auth, body: reqBody });
       if (res.status !== 204) fail(`settle failed with status ${res.status}`);
-      console.log("settled");
+      console.log(flags.json ? JSON.stringify({ ok: true, settled: seqs.map(String) }) : "settled");
       return;
     }
     case "capacity": {
@@ -838,6 +855,124 @@ async function cmdNative({ flags, rest }) {
   }
 }
 
+async function cmdRoom({ flags, rest }) {
+  const op = rest[0];
+  if (op === undefined) {
+    fail("usage: station room <sync|configure|append|snapshot> --room HEX --station URL --credential-file FILE [--ca PEM] [--json] ...");
+  }
+  const roomId = parseHexFixed("room", flags.room, 32);
+  const roomHex = roomId.toString("hex");
+  const credFile = flags["credential-file"] ?? fail("--credential-file required");
+  const token = readCredentialFile(credFile);
+  const auth = { Authorization: `Bearer ${token}` };
+  const jsonHeaders = { ...auth, "Content-Type": "application/json" };
+
+  switch (op) {
+    case "sync": {
+      const res = await httpsRequest({ flags, method: "GET", pathname: `/v1/rooms/${roomHex}/sync`, headers: auth });
+      if (res.status !== 200) fail(`room sync failed with status ${res.status}: ${res.body.toString("utf8")}`);
+      console.log(res.body.toString("utf8"));
+      return;
+    }
+    case "configure": {
+      const payload = {};
+      if (flags["policy-file"] !== undefined) {
+        Object.assign(payload, JSON.parse(fs.readFileSync(flags["policy-file"], "utf8")));
+      }
+      if (flags.epoch !== undefined) payload.epoch = Number(flags.epoch);
+      if (flags["state-root"] !== undefined) payload.stateRootHex = parseHexFixed("state-root", flags["state-root"], 32).toString("hex");
+      if (flags["write-token-key-file"] !== undefined) {
+        const keyHex = fs.readFileSync(flags["write-token-key-file"], "utf8").trim().toLowerCase();
+        payload.writeTokenKeyHex = parseHexFixed("write-token-key-file", keyHex, 32).toString("hex");
+      }
+      if (flags["epoch-auth-key-file"] !== undefined) {
+        const keyHex = fs.readFileSync(flags["epoch-auth-key-file"], "utf8").trim().toLowerCase();
+        payload.epochAuthKeyHex = parseHexFixed("epoch-auth-key-file", keyHex, 32).toString("hex");
+      }
+      if (flags["max-payload-bytes"] !== undefined) payload.maxPayloadBytes = Number(flags["max-payload-bytes"]);
+      if (flags.replace === true) payload.mode = "replace";
+      const res = await httpsRequest({
+        flags,
+        method: "POST",
+        pathname: `/v1/rooms/${roomHex}/config`,
+        headers: jsonHeaders,
+        body: Buffer.from(JSON.stringify(payload), "utf8"),
+      });
+      if (res.status !== 200) fail(`room configure failed with status ${res.status}: ${res.body.toString("utf8")}`);
+      console.log(res.body.toString("utf8"));
+      return;
+    }
+    case "append": {
+      const ciphertextFile = flags["ciphertext-file"] ?? fail("--ciphertext-file required");
+      const ciphertext = new Uint8Array(fs.readFileSync(ciphertextFile));
+      const { cidForBytes, createBlindCommit } = await import("pactium");
+      let epoch = flags.epoch !== undefined ? Number(flags.epoch) : undefined;
+      let seq = flags.seq !== undefined ? Number(flags.seq) : undefined;
+      let stateRoot = flags["state-root"] !== undefined ? parseHexFixed("state-root", flags["state-root"], 32).toString("hex") : undefined;
+      let parentHashes = Array.isArray(flags.parent)
+        ? flags.parent.map((p) => parseHexFixed("parent", p, 32).toString("hex"))
+        : undefined;
+      if (epoch === undefined || seq === undefined || stateRoot === undefined || parentHashes === undefined) {
+        const syncRes = await httpsRequest({ flags, method: "GET", pathname: `/v1/rooms/${roomHex}/sync`, headers: auth });
+        if (syncRes.status !== 200) fail(`room sync failed before append with status ${syncRes.status}`);
+        const sync = JSON.parse(syncRes.body.toString("utf8"));
+        epoch ??= sync.info?.epoch ?? 0;
+        seq ??= sync.info?.nextSeq ?? 0;
+        stateRoot ??= sync.info?.stateRootHex ?? "0".repeat(64);
+        parentHashes ??= Array.isArray(sync.heads) ? sync.heads : [];
+      }
+      const payloadCid = cidForBytes(ciphertext);
+      const commit = createBlindCommit({
+        ledgerId: roomHex,
+        epoch,
+        seq,
+        parentHashes,
+        payloadCid,
+        payloadBytes: ciphertext.byteLength,
+        stateRoot,
+      });
+      const res = await httpsRequest({
+        flags,
+        method: "POST",
+        pathname: `/v1/rooms/${roomHex}/commits`,
+        headers: jsonHeaders,
+        body: Buffer.from(JSON.stringify({ commit, ciphertextBase64: Buffer.from(ciphertext).toString("base64") }), "utf8"),
+      });
+      if (res.status !== 200) fail(`room append failed with status ${res.status}: ${res.body.toString("utf8")}`);
+      console.log(res.body.toString("utf8"));
+      return;
+    }
+    case "snapshot": {
+      const ciphertextFile = flags["ciphertext-file"] ?? fail("--ciphertext-file required");
+      const proofFile = flags["proof-file"] ?? fail("--proof-file required");
+      const ciphertext = fs.readFileSync(ciphertextFile);
+      const proofPayload = JSON.parse(fs.readFileSync(proofFile, "utf8"));
+      const body = {
+        proof: proofPayload.proof ?? proofPayload,
+        snapshotCiphertextBase64: ciphertext.toString("base64"),
+        ...(Array.isArray(proofPayload.deltas) ? { deltas: proofPayload.deltas } : {}),
+        ...(flags["expected-prev-state-root"] !== undefined
+          ? { expectedPrevStateRoot: parseHexFixed("expected-prev-state-root", flags["expected-prev-state-root"], 32).toString("hex") }
+          : proofPayload.expectedPrevStateRoot !== undefined
+            ? { expectedPrevStateRoot: proofPayload.expectedPrevStateRoot }
+            : {}),
+      };
+      const res = await httpsRequest({
+        flags,
+        method: "POST",
+        pathname: `/v1/rooms/${roomHex}/snapshots`,
+        headers: jsonHeaders,
+        body: Buffer.from(JSON.stringify(body), "utf8"),
+      });
+      if (res.status !== 200) fail(`room snapshot failed with status ${res.status}: ${res.body.toString("utf8")}`);
+      console.log(res.body.toString("utf8"));
+      return;
+    }
+    default:
+      fail(`unknown room command '${op}'`);
+  }
+}
+
 const commands = {
   init: (a) => cmdInit(a),
   "check-config": (a) => cmdCheckConfig(a),
@@ -846,6 +981,7 @@ const commands = {
   "revocation-mint": (a) => cmdRevocationMint(a),
   revoke: async (a) => cmdRevoke(a),
   native: async (a) => cmdNative(a),
+  room: async (a) => cmdRoom(a),
   tls: (a) => cmdTls(a),
   "cloudflare-deploy": (a) => cmdCloudflareDeploy(a),
   "docker-deploy": async (a) => cmdDockerDeploy(a),

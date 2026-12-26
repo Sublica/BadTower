@@ -48,6 +48,7 @@ interface RoomConfigRequest {
   readonly maxPayloadBytes?: number;
   readonly requireEpochBlindToken?: boolean;
   readonly requireQuorumOnEpochAdvance?: boolean;
+  readonly mode?: "patch" | "replace";
 }
 
 function parseOptionalHex32(name: string, hex: string | undefined): Uint8Array | undefined {
@@ -129,11 +130,19 @@ export class BlindRoom extends DurableObject<Env> {
       try {
         const parsed = JSON.parse(bodyJson);
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          return { ok: false, status: 400, bodyJson: "" };
+          return {
+            ok: false,
+            status: 400,
+            bodyJson: JSON.stringify({ ok: false, error: "room config body must be a JSON object" }),
+          };
         }
         input = parsed as RoomConfigRequest;
       } catch {
-        return { ok: false, status: 400, bodyJson: "" };
+        return {
+          ok: false,
+          status: 400,
+          bodyJson: JSON.stringify({ ok: false, error: "invalid JSON body" }),
+        };
       }
       try {
         const stateRoot = parseOptionalHex32("stateRootHex", input.stateRootHex);
@@ -154,10 +163,17 @@ export class BlindRoom extends DurableObject<Env> {
           ...(input.requireQuorumOnEpochAdvance !== undefined
             ? { requireQuorumOnEpochAdvance: input.requireQuorumOnEpochAdvance }
             : {}),
+          ...(input.mode === "replace" ? { replacePolicy: true } : {}),
         });
         return { ok: true, status: 200, bodyJson: JSON.stringify(info) };
-      } catch {
-        return { ok: false, status: 403, bodyJson: "" };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "room configuration rejected";
+        const status = message.includes("revoked") ? 403 : 400;
+        return {
+          ok: false,
+          status,
+          bodyJson: JSON.stringify({ ok: false, error: message }),
+        };
       }
     });
   }
