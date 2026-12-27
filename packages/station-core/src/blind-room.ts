@@ -676,13 +676,50 @@ function parseSignedCompactedAnchors(
   return { ok: true, hasField: true, anchors: [...out].sort() };
 }
 
+function verifiedEnvelopeCompactedAnchors(
+  header: SnapshotTransitionHeaderRecord,
+  quorumPolicy: QuorumPolicyConfig | null,
+): string[] {
+  if (header.envelope === null || header.envelope === undefined) return [];
+  const verified = verifyWrappedOrFlatEnvelope(
+    utf8Encode(JSON.stringify(header.envelope)),
+    quorumPolicy,
+    [ENVELOPE_DOMAINS.snapshot, ENVELOPE_DOMAIN_SNAPSHOT_LEGACY],
+  );
+  if (!verified.ok) return [];
+  if (
+    verified.core.prevStateRoot !== bytesToHex(Uint8Array.from(header.prevStateRoot)) ||
+    verified.core.deltaMerkleRoot !== bytesToHex(Uint8Array.from(header.deltaMerkleRoot)) ||
+    verified.core.nextStateRoot !== bytesToHex(Uint8Array.from(header.nextStateRoot)) ||
+    verified.core.snapshotCid !== bytesToHex(Uint8Array.from(header.snapshotCid))
+  ) {
+    return [];
+  }
+  if ("epoch" in verified.core && verified.core.epoch !== header.epoch) {
+    return [];
+  }
+  const parsed = parseSignedCompactedAnchors(verified.core);
+  return parsed.ok && parsed.hasField ? parsed.anchors : [];
+}
+
+function sanitizeHeaderRecord(
+  header: SnapshotTransitionHeaderRecord,
+  quorumPolicy: QuorumPolicyConfig | null,
+): SnapshotTransitionHeaderRecord {
+  const verifiedAnchors = verifiedEnvelopeCompactedAnchors(header, quorumPolicy);
+  const { compactedParentHashes: _legacy, ...rest } = header;
+  return verifiedAnchors.length > 0
+    ? { ...rest, compactedParentHashes: verifiedAnchors }
+    : rest;
+}
+
 function attestedAnchorsFromChain(
   chainSlice: readonly SnapshotTransitionHeaderRecord[],
+  quorumPolicy: QuorumPolicyConfig | null,
 ): string[] {
   const out = new Set<string>();
   for (const h of chainSlice) {
-    if (h.envelope === null || h.envelope === undefined) continue;
-    for (const parent of h.compactedParentHashes ?? []) {
+    for (const parent of verifiedEnvelopeCompactedAnchors(h, quorumPolicy)) {
       out.add(parent);
     }
   }
@@ -2246,6 +2283,7 @@ export class BlindRoomStore {
     // Append lightweight signed SnapshotTransitionHeader (omitting `deltaCids`,
     // capped to MAX_SNAPSHOT_HEADER_CHAIN = 64) and preflight serialized byte
     // size BEFORE mutating any state, writing blobs, or deleting deltas (R4-P0-05).
+    const quorumPolicy = meta.policy?.quorumPolicy ?? null;
     const existingChain = await this.getSnapshotHeaderChain();
     const newHeader: SnapshotTransitionHeaderRecord = {
       epoch: input.epoch,
@@ -2259,12 +2297,13 @@ export class BlindRoomStore {
       ...(headerEnvelope !== undefined ? { envelope: headerEnvelope } : {}),
     };
     const nextChain = [...existingChain, newHeader].slice(-MAX_SNAPSHOT_HEADER_CHAIN);
-    // Compute outgoing compactedParentHashes strictly from signed envelopes inside
-    // `chainSlice` so neither unsigned proofs nor evicted headers ever emit
-    // unattested anchors, while `anchor:<hash>` + `SURVIVING_ANCHORS_KEY` stay durable on station.
+    // Compute outgoing compactedParentHashes strictly from verified signed
+    // envelopes inside `chainSlice` so neither unsigned proofs, legacy cached
+    // headers, nor evicted headers ever emit unattested anchors, while
+    // `anchor:<hash>` + `SURVIVING_ANCHORS_KEY` stay durable on station.
     const buildFinalEnrichedProof = (chainSlice: readonly SnapshotTransitionHeaderRecord[]): Uint8Array => {
       const enriched: Record<string, unknown> = { ...rec };
-      const sortedAnchors = attestedAnchorsFromChain(chainSlice);
+      const sortedAnchors = attestedAnchorsFromChain(chainSlice, quorumPolicy);
       if (chainSlice.length > 1) {
         enriched.headerChain = chainSlice;
       } else {
@@ -2458,9 +2497,10 @@ export class BlindRoomStore {
       const proofBlock = await this.storage.getBlock(snapIndex.proofBlobCid);
       if (snapBlock?.bytes && proofBlock?.bytes) {
         let proofBytes = proofBlock.bytes;
+        const quorumPolicy = meta.policy?.quorumPolicy ?? null;
         const headerChain = await this.getSnapshotHeaderChain();
         const trimmedChain = headerChain.slice(-MAX_SNAPSHOT_HEADER_CHAIN);
-        const compactedParentHashes = attestedAnchorsFromChain(trimmedChain);
+        const compactedParentHashes = attestedAnchorsFromChain(trimmedChain, quorumPolicy);
         const parsedProof = JSON.parse(utf8Decode(proofBlock.bytes)) as Record<string, unknown>;
         if (!parsedProof || typeof parsedProof !== "object" || Array.isArray(parsedProof)) {
           throw new Error("corrupt snapshot proof JSON during sync enrichment");
@@ -2482,7 +2522,7 @@ export class BlindRoomStore {
             } else {
               delete enriched.headerChain;
             }
-            const anchors = attestedAnchorsFromChain(slice);
+            const anchors = attestedAnchorsFromChain(slice, quorumPolicy);
             if (anchors.length > 0) {
               enriched.compactedParentHashes = anchors;
             } else {
@@ -2982,9 +3022,13 @@ export class BlindRoomStore {
   }
 
   async getSnapshotHeaderChain(): Promise<readonly SnapshotTransitionHeaderRecord[]> {
-    await this.ensureStorage();
+    const meta = await this.loadMeta();
+    const quorumPolicy = meta?.policy?.quorumPolicy ?? null;
     const raw = await this.storage.getProtocolObject(SCOPE, SNAPSHOT_CHAIN_KEY, null);
-    return Array.isArray(raw) ? (raw as SnapshotTransitionHeaderRecord[]) : [];
+    if (!Array.isArray(raw)) return [];
+    return (raw as SnapshotTransitionHeaderRecord[]).map((h) =>
+      sanitizeHeaderRecord(h, quorumPolicy),
+    );
   }
 
   async listEpochTransitions(): Promise<readonly EpochTransitionRecord[]> {

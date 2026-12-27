@@ -1702,6 +1702,36 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
         new TextDecoder().decode(okSignedRes.snapshot.pactiumProofJson),
       ) as Record<string, unknown>;
       expect(okReturnedProof.compactedParentHashes).toEqual([bytesToHex(ev2.event.eventHash)]);
+
+      // P1-01: Legacy cached header from older build containing unattested
+      // locally computed `compactedParentHashes` alongside a signed envelope
+      // MUST be sanitized on read in both `getSnapshotHeaderChain()` and `syncBinary()`.
+      const poisonedLegacyHash = "ab".repeat(32);
+      const legacyDbFiles = fs.readdirSync(dir).filter((f) => f.endsWith(".sqlite"));
+      const legacyDb = new DatabaseSync(path.join(dir, legacyDbFiles[0]!));
+      const legacyTables = legacyDb
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%objects%'")
+        .all() as Array<{ name: string }>;
+      const chainRow = legacyDb
+        .prepare(`SELECT value_json FROM ${legacyTables[0]!.name} WHERE scope = ? AND key = ?`)
+        .get("blind-room", "snapshot-header-chain") as { value_json: string };
+      const poisonedChain = JSON.parse(chainRow.value_json) as Array<Record<string, unknown>>;
+      const lastHeader = poisonedChain[poisonedChain.length - 1]!;
+      lastHeader.compactedParentHashes = [bytesToHex(ev2.event.eventHash), poisonedLegacyHash];
+      legacyDb
+        .prepare(`UPDATE ${legacyTables[0]!.name} SET value_json = ? WHERE scope = ? AND key = ?`)
+        .run(JSON.stringify(poisonedChain), "blind-room", "snapshot-header-chain");
+      legacyDb.close();
+
+      const sanitizedChain = await store.getSnapshotHeaderChain();
+      expect(sanitizedChain[sanitizedChain.length - 1]?.compactedParentHashes).toEqual([
+        bytesToHex(ev2.event.eventHash),
+      ]);
+      const syncedSanitized = await store.syncBinary({ knownHeads: [], fromEpoch: 0, limit: 16 });
+      const syncedProof = JSON.parse(
+        new TextDecoder().decode(syncedSanitized.snapshot!.pactiumProofJson),
+      ) as Record<string, unknown>;
+      expect(syncedProof.compactedParentHashes).toEqual([bytesToHex(ev2.event.eventHash)]);
     } finally {
       await store.close();
       fs.rmSync(dir, { recursive: true, force: true });
