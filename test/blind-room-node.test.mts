@@ -1119,9 +1119,9 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
       for (const h of parsedProof.headerChain ?? []) {
         expect("deltaCids" in h).toBe(false);
       }
-      // R2B-P0-04: compactedParentHashes are persisted and emitted on sync.
-      expect(Array.isArray(parsedProof.compactedParentHashes)).toBe(true);
-      expect(parsedProof.compactedParentHashes).toContain(bytesToHex(a1.event.eventHash));
+      // R6 Item #3: Unsigned proofs MUST NOT emit unattested `compactedParentHashes`,
+      // while station-local durable anchors still accept late concurrent events!
+      expect(parsedProof.compactedParentHashes).toBeUndefined();
 
       // Concurrent late event referencing pruned parent h1 MUST succeed via durable anchor.
       const p5 = new TextEncoder().encode("late-concurrent-on-pruned-h1");
@@ -1486,9 +1486,14 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
     try {
       const roomId = new Uint8Array(32).fill(0x5b);
       const wtk = new Uint8Array(32).fill(0x6c);
+      const signer = generateMlDsa87KeyPair();
+      const eligibleSigners = [
+        { keyId: "s1", alg: PACTIUM_SIGNATURE_ALGORITHM, pubkey: encodeStandardBase64(signer.publicKey) },
+      ];
       await store.configure({
         roomId,
         writeTokenKey: wtk,
+        quorumPolicy: { mode: "threshold", minSigners: 1, eligibleSigners },
         snapshotPolicy: { requireQuorumSignature: false, pruneIntermediateDeltas: true },
       });
       const r0 = new Uint8Array(32);
@@ -1530,13 +1535,17 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
       const deltaMerkleRoot = computeBinaryMerkleRoot([cid1]);
       const snapCid = new Uint8Array(32).fill(0x99);
       const nextStateRoot = computeBinaryNextStateRoot(r0, deltaMerkleRoot, snapCid);
-      const validProofJson = utf8Encode(
+      // R6 Item #3: Unsigned snapshot proof MUST NOT emit unattested outgoing
+      // `compactedParentHashes`, even when caller tries to smuggle them in,
+      // while station-local `surviving-compacted-anchors` STILL persists ev1!
+      const validUnsignedProofJson = utf8Encode(
         JSON.stringify({
           prevStateRoot: [...r0],
           deltaMerkleRoot: [...deltaMerkleRoot],
           nextStateRoot: [...nextStateRoot],
           snapshotCid: [...snapCid],
           deltaCids: [[...cid1]],
+          compactedParentHashes: [bytesToHex(ev1.event.eventHash)],
         }),
       );
       const snapRes = await store.commitBinarySnapshot({
@@ -1547,17 +1556,15 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
         nextStateRoot,
         snapshotCid: snapCid,
         encryptedSnapshot: new Uint8Array(64).fill(0xcc),
-        pactiumProofJson: validProofJson,
+        pactiumProofJson: validUnsignedProofJson,
       });
       expect(snapRes.ok).toBe(true);
       if (!snapRes.ok) throw new Error(snapRes.reason);
 
-      // R4-P0-05: Returned proof MUST be the exact enriched proof containing
-      // canonical `compactedParentHashes` matching ev1's hash.
       const returnedProof = JSON.parse(
         new TextDecoder().decode(snapRes.snapshot.pactiumProofJson),
       ) as Record<string, unknown>;
-      expect(returnedProof.compactedParentHashes).toEqual([bytesToHex(ev1.event.eventHash)]);
+      expect(returnedProof.compactedParentHashes).toBeUndefined();
 
       // R4-P0-03: surviving-parent causal anchor is persisted independently of headerChain!
       const anchorDbFiles = fs.readdirSync(dir).filter((f) => f.endsWith(".sqlite"));
@@ -1573,9 +1580,7 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
       expect(survivingRow).toBeDefined();
       expect(JSON.parse(survivingRow!.value_json)).toEqual([bytesToHex(ev1.event.eventHash)]);
 
-      // R4-P0-05: Raw proof JSON strictly under 1 MiB that crosses 1 MiB once
-      // enriched with `compactedParentHashes` (covering ev2) MUST fail closed
-      // with `payload-too-large` BEFORE writing any snapshot blob or mutating meta/stateRoot!
+      // R6 Item #3: Signed snapshot omitting a required surviving anchor MUST fail closed!
       const cid3 = new Uint8Array(32).fill(0x33);
       const ev3 = await store.appendBinaryEvent({
         epoch: 0,
@@ -1590,12 +1595,62 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
       const deltaMerkleRoot2 = computeBinaryMerkleRoot([cid2]);
       const nextSnapCid = new Uint8Array(32).fill(0xaa);
       const nextRoot2 = computeBinaryNextStateRoot(nextStateRoot, deltaMerkleRoot2, nextSnapCid);
+      const missingAnchorEnv = signEnvelope({
+        domain: "pactium.v1.snapshot",
+        core: {
+          epoch: 0,
+          prevStateRoot: bytesToHex(nextStateRoot),
+          deltaMerkleRoot: bytesToHex(deltaMerkleRoot2),
+          nextStateRoot: bytesToHex(nextRoot2),
+          snapshotCid: bytesToHex(nextSnapCid),
+          compactedParentHashes: [],
+        },
+        signers: [{ keyId: "s1", publicKey: signer.publicKey, secretKey: signer.secretKey }],
+      });
+      const missingAnchorRes = await store.commitBinarySnapshot({
+        epoch: 0,
+        blindToken: tokenFor(nextStateRoot),
+        prevStateRoot: nextStateRoot,
+        deltaMerkleRoot: deltaMerkleRoot2,
+        nextStateRoot: nextRoot2,
+        snapshotCid: nextSnapCid,
+        encryptedSnapshot: new Uint8Array(64).fill(0xdd),
+        pactiumProofJson: utf8Encode(
+          JSON.stringify({
+            prevStateRoot: [...nextStateRoot],
+            deltaMerkleRoot: [...deltaMerkleRoot2],
+            nextStateRoot: [...nextRoot2],
+            snapshotCid: [...nextSnapCid],
+            deltaCids: [[...cid2]],
+            envelope: missingAnchorEnv,
+          }),
+        ),
+      });
+      expect(missingAnchorRes.ok).toBe(false);
+      if (!missingAnchorRes.ok) expect(missingAnchorRes.failure).toBe("invalid-proof");
+
+      // R4-P0-05: Raw signed proof JSON strictly under 1 MiB that crosses 1 MiB once
+      // enriched with attested `compactedParentHashes` + `headerChain` MUST fail
+      // closed with `payload-too-large` BEFORE writing blobs or mutating stateRoot!
+      const signedEnv2 = signEnvelope({
+        domain: "pactium.v1.snapshot",
+        core: {
+          epoch: 0,
+          prevStateRoot: bytesToHex(nextStateRoot),
+          deltaMerkleRoot: bytesToHex(deltaMerkleRoot2),
+          nextStateRoot: bytesToHex(nextRoot2),
+          snapshotCid: bytesToHex(nextSnapCid),
+          compactedParentHashes: [bytesToHex(ev2.event.eventHash)],
+        },
+        signers: [{ keyId: "s1", publicKey: signer.publicKey, secretKey: signer.secretKey }],
+      });
       const baseBadProof = {
         prevStateRoot: [...nextStateRoot],
         deltaMerkleRoot: [...deltaMerkleRoot2],
         nextStateRoot: [...nextRoot2],
         snapshotCid: [...nextSnapCid],
         deltaCids: [[...cid2]],
+        envelope: signedEnv2,
         pad: "",
       };
       const baseLen = utf8Encode(JSON.stringify(baseBadProof)).length;
@@ -1620,6 +1675,33 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
       expect(infoAfterFail.stateRootHex).toBe(bytesToHex(nextStateRoot));
       const latestSnapMeta = await store.getLatestBinarySnapshotMeta();
       expect(latestSnapMeta?.snapshotCidHex).toBe(bytesToHex(snapCid));
+
+      // Finally, valid signed snapshot under 1 MiB emits exact signed `compactedParentHashes`.
+      const okSignedRes = await store.commitBinarySnapshot({
+        epoch: 0,
+        blindToken: tokenFor(nextStateRoot),
+        prevStateRoot: nextStateRoot,
+        deltaMerkleRoot: deltaMerkleRoot2,
+        nextStateRoot: nextRoot2,
+        snapshotCid: nextSnapCid,
+        encryptedSnapshot: new Uint8Array(64).fill(0xdd),
+        pactiumProofJson: utf8Encode(
+          JSON.stringify({
+            prevStateRoot: [...nextStateRoot],
+            deltaMerkleRoot: [...deltaMerkleRoot2],
+            nextStateRoot: [...nextRoot2],
+            snapshotCid: [...nextSnapCid],
+            deltaCids: [[...cid2]],
+            envelope: signedEnv2,
+          }),
+        ),
+      });
+      expect(okSignedRes.ok).toBe(true);
+      if (!okSignedRes.ok) throw new Error(okSignedRes.reason);
+      const okReturnedProof = JSON.parse(
+        new TextDecoder().decode(okSignedRes.snapshot.pactiumProofJson),
+      ) as Record<string, unknown>;
+      expect(okReturnedProof.compactedParentHashes).toEqual([bytesToHex(ev2.event.eventHash)]);
     } finally {
       await store.close();
       fs.rmSync(dir, { recursive: true, force: true });

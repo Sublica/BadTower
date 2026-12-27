@@ -650,6 +650,45 @@ function sanitizeEpochTransitionRecord(rec: EpochTransitionRecord): EpochTransit
   };
 }
 
+const ZERO_HASH_HEX_64 = "0".repeat(64);
+
+function parseSignedCompactedAnchors(
+  core: Record<string, unknown>,
+): { ok: true; hasField: boolean; anchors: string[] } | { ok: false; reason: string } {
+  if (!("compactedParentHashes" in core)) {
+    return { ok: true, hasField: false, anchors: [] };
+  }
+  const raw = core.compactedParentHashes;
+  if (!Array.isArray(raw)) {
+    return { ok: false, reason: "signed compactedParentHashes must be an array" };
+  }
+  const out = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") {
+      return { ok: false, reason: "signed compactedParentHashes entry must be a hex string" };
+    }
+    const hex = item.startsWith("sha256:") ? item.slice("sha256:".length) : item;
+    if (!HEX_64.test(hex) || hex === ZERO_HASH_HEX_64) {
+      return { ok: false, reason: "signed compactedParentHashes contains invalid or zero hash" };
+    }
+    out.add(hex);
+  }
+  return { ok: true, hasField: true, anchors: [...out].sort() };
+}
+
+function attestedAnchorsFromChain(
+  chainSlice: readonly SnapshotTransitionHeaderRecord[],
+): string[] {
+  const out = new Set<string>();
+  for (const h of chainSlice) {
+    if (h.envelope === null || h.envelope === undefined) continue;
+    for (const parent of h.compactedParentHashes ?? []) {
+      out.add(parent);
+    }
+  }
+  return [...out].sort();
+}
+
 function verifyWrappedOrFlatEnvelope(
   rawJson: Uint8Array,
   quorumPolicy: QuorumPolicyConfig | null,
@@ -1980,6 +2019,7 @@ export class BlindRoomStore {
 
     const coveredPayloadCids = new Set<string>();
     let headerEnvelope: unknown = undefined;
+    let signedCompactedAnchors: string[] | null = null;
     const isPactiumSnapshotProof = rec.kind === "pactium.snapshot-proof";
 
     // R4-P0-05: Perform ALL read-only proof verification BEFORE writing any
@@ -2082,6 +2122,13 @@ export class BlindRoomStore {
         ) {
           return { ok: false, failure: "invalid-proof", reason: "snapshot envelope core mismatches proof roots" };
         }
+        const parsedAnchors = parseSignedCompactedAnchors(verified.core);
+        if (!parsedAnchors.ok) {
+          return { ok: false, failure: "invalid-proof", reason: parsedAnchors.reason };
+        }
+        if (parsedAnchors.hasField) {
+          signedCompactedAnchors = parsedAnchors.anchors;
+        }
         headerEnvelope = rec.envelope;
       } else if (requireSig) {
         return { ok: false, failure: "invalid-proof", reason: "snapshot quorum signature required by policy" };
@@ -2154,29 +2201,46 @@ export class BlindRoomStore {
       }
     }
 
-    // Always retain 100% of pruned parents referenced by surviving events (P0-03),
-    // then add tips of the pruned set and remaining pruned hashes up to cap.
+    // Always retain 100% of pruned parents referenced by surviving events (P0-03)
+    // in station-local durable anchors; keep unattested local anchors strictly
+    // separate from cryptographically attested outgoing `compactedParentHashes`
+    // (R4-P0-03 / Round-6 Item #3).
     const referencedByPruned = new Set<string>();
     for (const ev of prunedEventIndices) {
       for (const p of ev.parentHashesHex) referencedByPruned.add(p);
     }
-    const compactedParentSet = new Set<string>();
+    const localCompactedParentSet = new Set<string>();
+    const requiredSurvivingAnchors: string[] = [];
     for (const ev of prunedEventIndices) {
       if (referencedByRemaining.has(ev.eventHashHex)) {
-        compactedParentSet.add(ev.eventHashHex);
+        requiredSurvivingAnchors.push(ev.eventHashHex);
+        localCompactedParentSet.add(ev.eventHashHex);
         nextSurvivingAnchorsSet.add(ev.eventHashHex);
+      }
+    }
+    if (signedCompactedAnchors !== null) {
+      const signedSet = new Set(signedCompactedAnchors);
+      for (const reqHash of requiredSurvivingAnchors) {
+        if (!signedSet.has(reqHash)) {
+          return {
+            ok: false,
+            failure: "invalid-proof",
+            reason: "signed compactedParentHashes omits required surviving parent anchor",
+          };
+        }
       }
     }
     for (const ev of prunedEventIndices) {
       if (!referencedByPruned.has(ev.eventHashHex)) {
-        compactedParentSet.add(ev.eventHashHex);
+        localCompactedParentSet.add(ev.eventHashHex);
       }
     }
     for (const ev of prunedEventIndices) {
-      if (compactedParentSet.size >= MAX_COMPACTED_PARENT_ANCHORS) break;
-      compactedParentSet.add(ev.eventHashHex);
+      if (localCompactedParentSet.size >= MAX_COMPACTED_PARENT_ANCHORS) break;
+      localCompactedParentSet.add(ev.eventHashHex);
     }
-    const compactedParentHashes = [...compactedParentSet].sort();
+    const compactedParentHashes = [...localCompactedParentSet].sort();
+    const attestedCompactedParentHashes = signedCompactedAnchors ?? [];
     const nextSurvivingAnchors = [...nextSurvivingAnchorsSet].sort();
 
     // Append lightweight signed SnapshotTransitionHeader (omitting `deltaCids`,
@@ -2189,22 +2253,18 @@ export class BlindRoomStore {
       deltaMerkleRoot: [...input.deltaMerkleRoot],
       nextStateRoot: [...input.nextStateRoot],
       snapshotCid: [...input.snapshotCid],
-      ...(compactedParentHashes.length > 0 ? { compactedParentHashes } : {}),
+      ...(attestedCompactedParentHashes.length > 0
+        ? { compactedParentHashes: attestedCompactedParentHashes }
+        : {}),
       ...(headerEnvelope !== undefined ? { envelope: headerEnvelope } : {}),
     };
     const nextChain = [...existingChain, newHeader].slice(-MAX_SNAPSHOT_HEADER_CHAIN);
-    // Compute compactedParentHashes strictly from `chainSlice` so evicting an
-    // old header never emits unattested anchors in the outgoing proof JSON,
-    // while `anchor:<hash>` + `SURVIVING_ANCHORS_KEY` stay durable on station.
+    // Compute outgoing compactedParentHashes strictly from signed envelopes inside
+    // `chainSlice` so neither unsigned proofs nor evicted headers ever emit
+    // unattested anchors, while `anchor:<hash>` + `SURVIVING_ANCHORS_KEY` stay durable on station.
     const buildFinalEnrichedProof = (chainSlice: readonly SnapshotTransitionHeaderRecord[]): Uint8Array => {
       const enriched: Record<string, unknown> = { ...rec };
-      const anchorsInSlice = new Set<string>();
-      for (const h of chainSlice) {
-        for (const parent of h.compactedParentHashes ?? []) {
-          anchorsInSlice.add(parent);
-        }
-      }
-      const sortedAnchors = [...anchorsInSlice].sort();
+      const sortedAnchors = attestedAnchorsFromChain(chainSlice);
       if (chainSlice.length > 1) {
         enriched.headerChain = chainSlice;
       } else {
@@ -2399,46 +2459,41 @@ export class BlindRoomStore {
       if (snapBlock?.bytes && proofBlock?.bytes) {
         let proofBytes = proofBlock.bytes;
         const headerChain = await this.getSnapshotHeaderChain();
-        const compactedParentSet = new Set<string>();
-        for (const h of headerChain) {
-          for (const parent of h.compactedParentHashes ?? []) {
-            compactedParentSet.add(parent);
-          }
-        }
-        const compactedParentHashes = [...compactedParentSet].sort();
+        const trimmedChain = headerChain.slice(-MAX_SNAPSHOT_HEADER_CHAIN);
+        const compactedParentHashes = attestedAnchorsFromChain(trimmedChain);
         const parsedProof = JSON.parse(utf8Decode(proofBlock.bytes)) as Record<string, unknown>;
         if (!parsedProof || typeof parsedProof !== "object" || Array.isArray(parsedProof)) {
           throw new Error("corrupt snapshot proof JSON during sync enrichment");
         }
         const shouldRewriteProof =
-          headerChain.length > 1 ||
+          trimmedChain.length > 1 ||
           compactedParentHashes.length > 0 ||
           "headerChain" in parsedProof ||
           "compactedParentHashes" in parsedProof;
         if (shouldRewriteProof) {
           const enriched: Record<string, unknown> = { ...parsedProof };
           // R4-P0-05: Always replace station-owned enrichment fields (`headerChain`
-          // and `compactedParentHashes`) with canonical station state — never allow
-          // caller-supplied `headerChain` to bypass the 64-entry bound.
-          const trimmedChain = headerChain.slice(-MAX_SNAPSHOT_HEADER_CHAIN);
-          if (trimmedChain.length > 1) {
-            enriched.headerChain = trimmedChain;
-          } else {
-            delete enriched.headerChain;
-          }
-          if (compactedParentHashes.length > 0) {
-            enriched.compactedParentHashes = compactedParentHashes;
-          } else {
-            delete enriched.compactedParentHashes;
-          }
-          let encoded = utf8Encode(JSON.stringify(enriched));
-          while (
-            encoded.length > MAX_ROOM_ENVELOPE_BYTES &&
-            Array.isArray(enriched.headerChain) &&
-            enriched.headerChain.length > 1
-          ) {
-            enriched.headerChain = (enriched.headerChain as unknown[]).slice(1);
-            encoded = utf8Encode(JSON.stringify(enriched));
+          // and `compactedParentHashes`) with canonical attested station state —
+          // never allow caller-supplied `headerChain` or unattested anchors out.
+          let activeChain = trimmedChain;
+          const applyChain = (slice: readonly SnapshotTransitionHeaderRecord[]): Uint8Array => {
+            if (slice.length > 1) {
+              enriched.headerChain = slice;
+            } else {
+              delete enriched.headerChain;
+            }
+            const anchors = attestedAnchorsFromChain(slice);
+            if (anchors.length > 0) {
+              enriched.compactedParentHashes = anchors;
+            } else {
+              delete enriched.compactedParentHashes;
+            }
+            return utf8Encode(JSON.stringify(enriched));
+          };
+          let encoded = applyChain(activeChain);
+          while (encoded.length > MAX_ROOM_ENVELOPE_BYTES && activeChain.length > 1) {
+            activeChain = activeChain.slice(1);
+            encoded = applyChain(activeChain);
           }
           if (encoded.length > MAX_ROOM_ENVELOPE_BYTES) {
             throw new Error("enriched snapshot proof exceeds 1 MiB bound during sync");
