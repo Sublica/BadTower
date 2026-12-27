@@ -76,10 +76,13 @@ const SNAPSHOT_CHAIN_KEY = "snapshot-header-chain";
 const EVENT_PREFIX = "event:";
 const ANCHOR_PREFIX = "anchor:";
 const EPOCH_TX_PREFIX = "epoch-tx:";
-const MAX_SNAPSHOT_HEADER_CHAIN = 256;
+const MAX_SNAPSHOT_HEADER_CHAIN = 64;
+const MAX_ROOM_ENVELOPE_BYTES = 1_048_576;
 const MAX_HISTORICAL_WRITE_TOKEN_KEYS = 32;
 const MAX_COMPACTED_PARENT_ANCHORS = 512;
 const CID_SHA256_RE = /^cid:sha256:([0-9a-f]{64})$/u;
+const SHA256_PREF_RE = /^sha256:([0-9a-f]{64})$/u;
+const ZERO_KEY_SHA256_HEX = bytesToHex(sha256Bytes(new Uint8Array(32)));
 
 function normalizeCidString(raw: string): string | null {
   if (CID_SHA256_RE.test(raw)) return raw;
@@ -1045,6 +1048,7 @@ export class BlindRoomStore {
    */
   async advanceEpoch(input: {
     envelope: unknown;
+    nextWriteTokenKeyHex?: string;
     prevEpoch?: number;
     nextEpoch?: number;
     payloadCid?: string;
@@ -1062,6 +1066,45 @@ export class BlindRoomStore {
       input.envelope instanceof Uint8Array
         ? input.envelope
         : utf8Encode(JSON.stringify(input.envelope));
+    const parsedEnvelope =
+      input.envelope instanceof Uint8Array
+        ? parseStrictCanonicalJson(utf8Decode(input.envelope))
+        : input.envelope;
+    const isIdempotentRetryCandidate =
+      meta.epoch > 0 &&
+      parsedEnvelope !== null &&
+      typeof parsedEnvelope === "object" &&
+      !Array.isArray(parsedEnvelope);
+    // P0-02: Allow idempotent retry when meta.epoch already equals nextEpoch
+    // and the exact recorded envelope matches (prevents lost HTTP response
+    // from forcing WS fallback into read-only admission).
+    if (isIdempotentRetryCandidate) {
+      const existingTx = (await this.storage.getProtocolObject(
+        SCOPE,
+        `${EPOCH_TX_PREFIX}${padSeq(meta.epoch)}`,
+        null,
+      )) as EpochTransitionRecord | null;
+      if (existingTx !== null) {
+        try {
+          if (canonicalString(existingTx.envelope) === canonicalString(parsedEnvelope)) {
+            if (
+              input.nextWriteTokenKeyHex !== undefined &&
+              input.nextWriteTokenKeyHex !== meta.writeTokenKeyHex
+            ) {
+              return {
+                ok: false,
+                failure: "invalid-proof",
+                reason: "nextWriteTokenKeyHex disagrees with committed epoch",
+              };
+            }
+            return { ok: true, info: await this.info(), transition: existingTx };
+          }
+        } catch {
+          // Fall through to full verification.
+        }
+      }
+    }
+
     const verified = verifyWrappedOrFlatEnvelope(
       envBytes,
       meta.policy?.quorumPolicy ?? null,
@@ -1087,19 +1130,42 @@ export class BlindRoomStore {
     if (input.nextEpoch !== undefined && input.nextEpoch !== core.nextEpoch) {
       return { ok: false, failure: "epoch-mismatch", reason: "nextEpoch disagrees with signed envelope" };
     }
-    const rawNextWtk =
-      typeof core.nextWriteTokenKeyHex === "string"
-        ? core.nextWriteTokenKeyHex
-        : typeof core.writeTokenKeyHex === "string"
-          ? core.writeTokenKeyHex
-          : null;
-    if (rawNextWtk === null || !HEX_64.test(rawNextWtk) || isAllZero(hexToBytes(rawNextWtk))) {
+    // P0-01: Public epoch-transition envelopes MUST commit `nextWriteTokenKeyHash`
+    // (sha256:<64-hex>), NEVER raw `nextWriteTokenKeyHex` / `writeTokenKeyHex`!
+    if ("nextWriteTokenKeyHex" in core || "writeTokenKeyHex" in core) {
       return {
         ok: false,
         failure: "invalid-proof",
-        reason: "epoch transition requires valid non-zero nextWriteTokenKeyHex",
+        reason: "epoch transition envelope must commit nextWriteTokenKeyHash, never raw key hex",
       };
     }
+    const rawHash = typeof core.nextWriteTokenKeyHash === "string" ? core.nextWriteTokenKeyHash : null;
+    const hashMatch = rawHash !== null ? SHA256_PREF_RE.exec(rawHash) : null;
+    if (hashMatch === null || hashMatch[1] === ZERO_KEY_SHA256_HEX) {
+      return {
+        ok: false,
+        failure: "invalid-proof",
+        reason: "epoch transition requires valid non-zero nextWriteTokenKeyHash",
+      };
+    }
+    const rawNextWtk = typeof input.nextWriteTokenKeyHex === "string" ? input.nextWriteTokenKeyHex : null;
+    if (rawNextWtk === null || !HEX_64.test(rawNextWtk) || isAllZero(hexToBytes(rawNextWtk))) {
+      return {
+        ok: false,
+        failure: "invalid-request",
+        reason: "private nextWriteTokenKeyHex field required outside signed envelope",
+      };
+    }
+    const computedHashHex = bytesToHex(sha256Bytes(hexToBytes(rawNextWtk)));
+    if (computedHashHex !== hashMatch[1]) {
+      return {
+        ok: false,
+        failure: "invalid-proof",
+        reason: "private nextWriteTokenKeyHex hash disagrees with signed nextWriteTokenKeyHash",
+      };
+    }
+    // P0-02: Require payloadCid / keyBundleCid / epochAuthKeyHex to be bound inside
+    // verified.core — NO unsigned HTTP body fallbacks!
     let normalizedPayloadCid: string | undefined;
     if (core.payloadCid !== undefined) {
       if (typeof core.payloadCid !== "string") {
@@ -1116,10 +1182,9 @@ export class BlindRoomStore {
       if (c === null) {
         return { ok: false, failure: "invalid-request", reason: "malformed payloadCid" };
       }
-      if (normalizedPayloadCid !== undefined && c !== normalizedPayloadCid) {
-        return { ok: false, failure: "invalid-proof", reason: "payloadCid disagrees with signed envelope" };
+      if (normalizedPayloadCid === undefined || c !== normalizedPayloadCid) {
+        return { ok: false, failure: "invalid-proof", reason: "unsigned payloadCid disagrees with signed envelope" };
       }
-      normalizedPayloadCid = c;
     }
     let normalizedKeyBundleCid: string | undefined;
     if (core.keyBundleCid !== undefined) {
@@ -1137,10 +1202,9 @@ export class BlindRoomStore {
       if (c === null) {
         return { ok: false, failure: "invalid-request", reason: "malformed keyBundleCid" };
       }
-      if (normalizedKeyBundleCid !== undefined && c !== normalizedKeyBundleCid) {
-        return { ok: false, failure: "invalid-proof", reason: "keyBundleCid disagrees with signed envelope" };
+      if (normalizedKeyBundleCid === undefined || c !== normalizedKeyBundleCid) {
+        return { ok: false, failure: "invalid-proof", reason: "unsigned keyBundleCid disagrees with signed envelope" };
       }
-      normalizedKeyBundleCid = c;
     }
     let nextPolicy = meta.policy;
     const rawNextQuorum = core.nextQuorumPolicy ?? core.quorumPolicy;
@@ -1156,14 +1220,22 @@ export class BlindRoomStore {
       nextPolicy = defaultPolicy(meta.roomIdHex, { quorumPolicy: normalized }, meta.policy ?? undefined);
     }
     let nextEpochAuthKeyHex = meta.epochAuthKeyHex;
-    const rawNextEak =
+    const rawSignedEak =
       typeof core.nextEpochAuthKeyHex === "string"
         ? core.nextEpochAuthKeyHex
         : typeof core.epochAuthKeyHex === "string"
           ? core.epochAuthKeyHex
-          : input.epochAuthKeyHex;
-    if (typeof rawNextEak === "string" && HEX_64.test(rawNextEak)) {
-      nextEpochAuthKeyHex = rawNextEak;
+          : undefined;
+    if (rawSignedEak !== undefined) {
+      if (!HEX_64.test(rawSignedEak)) {
+        return { ok: false, failure: "invalid-proof", reason: "invalid epochAuthKeyHex in signed envelope" };
+      }
+      if (input.epochAuthKeyHex !== undefined && input.epochAuthKeyHex !== rawSignedEak) {
+        return { ok: false, failure: "invalid-proof", reason: "epochAuthKeyHex disagrees with signed envelope" };
+      }
+      nextEpochAuthKeyHex = rawSignedEak;
+    } else if (input.epochAuthKeyHex !== undefined && input.epochAuthKeyHex !== meta.epochAuthKeyHex) {
+      return { ok: false, failure: "invalid-proof", reason: "unsigned epochAuthKeyHex override rejected" };
     }
 
     const nextEpoch = meta.epoch + 1;
@@ -1172,10 +1244,6 @@ export class BlindRoomStore {
       meta.epoch,
       meta.writeTokenKeyHex,
     );
-    const parsedEnvelope =
-      input.envelope instanceof Uint8Array
-        ? parseStrictCanonicalJson(utf8Decode(input.envelope))
-        : input.envelope;
     const transition: EpochTransitionRecord = {
       prevEpoch: meta.epoch,
       nextEpoch,
@@ -1394,22 +1462,28 @@ export class BlindRoomStore {
             return { ok: false, failure: "invalid-proof", reason: "epoch transition parentHashes mismatch" };
           }
         }
-        const rawNextWtk =
-          typeof core.nextWriteTokenKeyHex === "string"
-            ? core.nextWriteTokenKeyHex
-            : typeof core.writeTokenKeyHex === "string"
-              ? core.writeTokenKeyHex
-              : null;
-        if (rawNextWtk !== null) {
-          if (!HEX_64.test(rawNextWtk) || isAllZero(hexToBytes(rawNextWtk))) {
-            return { ok: false, failure: "invalid-proof", reason: "invalid nextWriteTokenKeyHex" };
-          }
-          nextWriteTokenKeyHex = rawNextWtk;
-        } else if (meta.writeTokenKeyHex !== null) {
+        if (
+          "nextWriteTokenKeyHex" in core ||
+          "writeTokenKeyHex" in core
+        ) {
           return {
             ok: false,
             failure: "invalid-proof",
-            reason: "epoch transition must rotate writeTokenKeyHex on configured room",
+            reason: "epoch transition envelope must commit nextWriteTokenKeyHash, never raw key hex",
+          };
+        }
+        if (core.nextWriteTokenKeyHash !== undefined) {
+          return {
+            ok: false,
+            failure: "epoch-mismatch",
+            reason: "advance epoch via POST /v1/rooms/:id/epochs before appending rotated events",
+          };
+        }
+        if (meta.writeTokenKeyHex !== null) {
+          return {
+            ok: false,
+            failure: "invalid-proof",
+            reason: "epoch transition must commit nextWriteTokenKeyHash via POST /v1/rooms/:id/epochs",
           };
         }
         const rawNextEak =
@@ -1705,6 +1779,9 @@ export class BlindRoomStore {
       ) {
         return { ok: false, failure: "invalid-proof", reason: "snapshot proof checkpoint disagrees with frame fields" };
       }
+      if (!Array.isArray(rec.deltas)) {
+        return { ok: false, failure: "invalid-proof", reason: "full pactium snapshot-proof requires deltas array before pruning" };
+      }
       // Check capacity and persist ciphertext & proof blobs BEFORE committing
       // the Pactium snapshot branch (R2A-P0-01 / R2A-P0-02).
       const snapBlob = await this.storage.putBlock(input.encryptedSnapshot, {
@@ -1718,6 +1795,7 @@ export class BlindRoomStore {
 
       const res = await this.pactiumFor(meta).commitSnapshot({
         proof: rec as unknown as SnapshotProof,
+        deltas: rec.deltas as readonly SnapshotDeltaEntry[],
         expectedPrevStateRoot: `sha256:${meta.stateRootHex}`,
       });
       if (!res.ok) {
@@ -1727,12 +1805,10 @@ export class BlindRoomStore {
           reason: res.failures.map((f) => f.code).join(", ") || "pactium snapshot proof rejected",
         };
       }
-      if (Array.isArray(rec.deltas)) {
-        for (const d of rec.deltas) {
-          if (d && typeof d === "object" && typeof (d as Record<string, unknown>).payloadCid === "string") {
-            const rawCid = String((d as Record<string, unknown>).payloadCid).replace(/^cid:sha256:/, "");
-            if (HEX_64.test(rawCid)) coveredPayloadCids.add(rawCid);
-          }
+      for (const d of rec.deltas) {
+        if (d && typeof d === "object" && typeof (d as Record<string, unknown>).payloadCid === "string") {
+          const rawCid = String((d as Record<string, unknown>).payloadCid).replace(/^cid:sha256:/, "");
+          if (HEX_64.test(rawCid)) coveredPayloadCids.add(rawCid);
         }
       }
     } else {
@@ -1834,16 +1910,16 @@ export class BlindRoomStore {
       nextStateRootHex: snapIndex.nextStateRootHex,
     });
 
-    // Safe causal pruning (Astra A-P0-04 + Carbon P0-3 + R2B-P0-04): prune ONLY
-    // events whose payloadCid is covered by the snapshot frontier (`coveredPayloadCids`),
-    // NEVER blindly deleting concurrent uncompacted events, and retain durable
-    // `anchor:` entries for pruned parent hashes so concurrent branches referencing
-    // a compacted parent remain valid.
-    let prunedEvents = 0;
+    // Safe causal pruning plan (Astra A-P0-04 + Carbon P0-3 + R2B-P0-04 + P0-05):
+    // Classify covered vs remaining events FIRST without deleting anything,
+    // preflight serialized header-chain size (<= MAX_ROOM_ENVELOPE_BYTES),
+    // publish anchors + headerChain + latest-snapshot + meta BEFORE deleting
+    // covered delta keys and running GC!
     let reclaimedTrackedBytes = 0;
     const retainBlockCids = new Set<string>([snapIndex.blobCid, snapIndex.proofBlobCid]);
     const remainingEvents: PersistedEventIndex[] = [];
     const prunedEventIndices: PersistedEventIndex[] = [];
+    const toDeleteEventKeys: Array<{ key: string; seq: number }> = [];
 
     if (prevSnapIndex !== null) {
       if (prevSnapIndex.blobCid !== snapIndex.blobCid) {
@@ -1877,11 +1953,7 @@ export class BlindRoomStore {
             idx.envelopeByteLength ??
             Number((await this.storage.getBlock(idx.envelopeBlobCid))?.byteLength ?? 0);
         }
-        if (this.storage.deleteProtocolObject) {
-          await this.storage.deleteProtocolObject(SCOPE, key);
-          await this.storage.deleteProtocolObject(SEQ_SCOPE, padSeq(idx.deliverySequence));
-          prunedEvents += 1;
-        }
+        toDeleteEventKeys.push({ key, seq: idx.deliverySequence });
       } else {
         retainBlockCids.add(idx.blobCid);
         if (idx.envelopeBlobCid !== undefined) retainBlockCids.add(idx.envelopeBlobCid);
@@ -1897,18 +1969,20 @@ export class BlindRoomStore {
       for (const p of ev.parentHashesHex) referencedByRemaining.add(p);
     }
 
-    // Record durable compacted parent anchors (tips of pruned set + any pruned hash
-    // still referenced by remaining events + remaining pruned hashes up to cap).
+    // Always retain 100% of pruned parents referenced by surviving events (P0-03),
+    // then add tips of the pruned set and remaining pruned hashes up to cap.
     const referencedByPruned = new Set<string>();
     for (const ev of prunedEventIndices) {
       for (const p of ev.parentHashesHex) referencedByPruned.add(p);
     }
     const compactedParentSet = new Set<string>();
     for (const ev of prunedEventIndices) {
-      if (
-        referencedByRemaining.has(ev.eventHashHex) ||
-        !referencedByPruned.has(ev.eventHashHex)
-      ) {
+      if (referencedByRemaining.has(ev.eventHashHex)) {
+        compactedParentSet.add(ev.eventHashHex);
+      }
+    }
+    for (const ev of prunedEventIndices) {
+      if (!referencedByPruned.has(ev.eventHashHex)) {
         compactedParentSet.add(ev.eventHashHex);
       }
     }
@@ -1916,16 +1990,11 @@ export class BlindRoomStore {
       if (compactedParentSet.size >= MAX_COMPACTED_PARENT_ANCHORS) break;
       compactedParentSet.add(ev.eventHashHex);
     }
-    const compactedParentHashes = [...compactedParentSet].sort().slice(0, MAX_COMPACTED_PARENT_ANCHORS);
-    for (const anchorHash of compactedParentHashes) {
-      await this.storage.putProtocolObject(SCOPE, `${ANCHOR_PREFIX}${anchorHash}`, {
-        epoch: input.epoch,
-        nextStateRootHex: snapIndex.nextStateRootHex,
-      });
-    }
+    const compactedParentHashes = [...compactedParentSet].sort();
 
-    // Append lightweight signed SnapshotTransitionHeader to header chain retained across blob GCs.
-    // Omit `deltaCids` from historical headers to keep headerChain compact (R2-CARBON-P1-1).
+    // Append lightweight signed SnapshotTransitionHeader (omitting `deltaCids`,
+    // capped to MAX_SNAPSHOT_HEADER_CHAIN = 64) and preflight serialized byte
+    // size BEFORE mutating any state or deleting covered deltas (P0-05).
     const existingChain = await this.getSnapshotHeaderChain();
     const newHeader: SnapshotTransitionHeaderRecord = {
       epoch: input.epoch,
@@ -1937,10 +2006,59 @@ export class BlindRoomStore {
       ...(headerEnvelope !== undefined ? { envelope: headerEnvelope } : {}),
     };
     const nextChain = [...existingChain, newHeader].slice(-MAX_SNAPSHOT_HEADER_CHAIN);
+    while (
+      nextChain.length > 1 &&
+      utf8Encode(JSON.stringify(nextChain)).length > MAX_ROOM_ENVELOPE_BYTES - 65_536
+    ) {
+      nextChain.shift();
+    }
+    if (utf8Encode(JSON.stringify(nextChain)).length > MAX_ROOM_ENVELOPE_BYTES) {
+      return {
+        ok: false,
+        failure: "payload-too-large",
+        reason: "snapshot header chain exceeds 1 MiB canonical JSON bound",
+      };
+    }
+
+    const nextHeadSet = new Set<string>([snapshotHeadHex]);
+    for (const ev of remainingEvents) {
+      if (!referencedByRemaining.has(ev.eventHashHex)) {
+        nextHeadSet.add(ev.eventHashHex);
+      }
+    }
+    const nextHeadsHex = [...nextHeadSet].sort();
+    const nextTrackedBlobBytes =
+      Math.max(0, meta.trackedBlobBytes - reclaimedTrackedBytes) + addedBytes;
+    const updatedMeta: PersistedRoomMeta = {
+      ...meta,
+      stateRootHex: bytesToHex(input.nextStateRoot),
+      headHashesHex: nextHeadsHex,
+      firstSeq: remainingEvents.length > 0 ? minRemainingSeq : meta.nextSeq,
+      eventCount: remainingEvents.length,
+      trackedBlobBytes: nextTrackedBlobBytes,
+    };
+
+    // Publish anchors, headerChain, latest-snapshot, and updated meta FIRST (P0-05).
+    for (const anchorHash of compactedParentHashes) {
+      await this.storage.putProtocolObject(SCOPE, `${ANCHOR_PREFIX}${anchorHash}`, {
+        epoch: input.epoch,
+        nextStateRootHex: snapIndex.nextStateRootHex,
+      });
+    }
     await this.storage.putProtocolObject(SCOPE, SNAPSHOT_CHAIN_KEY, nextChain);
     await this.storage.putProtocolObject(SCOPE, SNAPSHOT_KEY, snapIndex);
+    await this.saveMeta(updatedMeta);
     this.meter?.rowsWritten("submit", 3 + compactedParentHashes.length);
 
+    // Delete covered delta keys & run GC ONLY AFTER durable snapshot publication.
+    let prunedEvents = 0;
+    if (this.storage.deleteProtocolObject) {
+      for (const del of toDeleteEventKeys) {
+        await this.storage.deleteProtocolObject(SCOPE, del.key);
+        await this.storage.deleteProtocolObject(SEQ_SCOPE, padSeq(del.seq));
+        prunedEvents += 1;
+      }
+    }
     if (this.storage.collectGarbage) {
       await this.storage.collectGarbage({
         roots: [...retainBlockCids],
@@ -1956,26 +2074,6 @@ export class BlindRoomStore {
     if (this.storage.reclaimDatabasePages) {
       await this.storage.reclaimDatabasePages();
     }
-
-    const nextHeadSet = new Set<string>([snapshotHeadHex]);
-    for (const ev of remainingEvents) {
-      if (!referencedByRemaining.has(ev.eventHashHex)) {
-        nextHeadSet.add(ev.eventHashHex);
-      }
-    }
-    const nextHeadsHex = [...nextHeadSet].sort();
-
-    const nextTrackedBlobBytes =
-      Math.max(0, meta.trackedBlobBytes - reclaimedTrackedBytes) + addedBytes;
-    const updatedMeta: PersistedRoomMeta = {
-      ...meta,
-      stateRootHex: bytesToHex(input.nextStateRoot),
-      headHashesHex: nextHeadsHex,
-      firstSeq: remainingEvents.length > 0 ? minRemainingSeq : meta.nextSeq,
-      eventCount: remainingEvents.length,
-      trackedBlobBytes: nextTrackedBlobBytes,
-    };
-    await this.saveMeta(updatedMeta);
 
     return {
       ok: true,
@@ -2044,13 +2142,23 @@ export class BlindRoomStore {
             const parsedProof = JSON.parse(utf8Decode(proofBlock.bytes)) as Record<string, unknown>;
             if (parsedProof && typeof parsedProof === "object" && !Array.isArray(parsedProof)) {
               const enriched: Record<string, unknown> = { ...parsedProof };
-              if (headerChain.length > 1 && !("headerChain" in enriched)) {
-                enriched.headerChain = headerChain;
+              const trimmedChain = headerChain.slice(-MAX_SNAPSHOT_HEADER_CHAIN);
+              if (trimmedChain.length > 1 && !("headerChain" in enriched)) {
+                enriched.headerChain = trimmedChain;
               }
               if (compactedParentHashes.length > 0 && !("compactedParentHashes" in enriched)) {
                 enriched.compactedParentHashes = compactedParentHashes;
               }
-              proofBytes = utf8Encode(JSON.stringify(enriched));
+              let encoded = utf8Encode(JSON.stringify(enriched));
+              while (
+                encoded.length > MAX_ROOM_ENVELOPE_BYTES &&
+                Array.isArray(enriched.headerChain) &&
+                enriched.headerChain.length > 1
+              ) {
+                enriched.headerChain = (enriched.headerChain as unknown[]).slice(1);
+                encoded = utf8Encode(JSON.stringify(enriched));
+              }
+              proofBytes = encoded.length <= MAX_ROOM_ENVELOPE_BYTES ? encoded : proofBlock.bytes;
             }
           } catch {
             // Preserve raw proof bytes if non-JSON.

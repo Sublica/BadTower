@@ -212,6 +212,9 @@ export class BlindRoom extends DurableObject<Env> {
       const envelope = rec.envelope ?? rec;
       const outcome = await this.store.advanceEpoch({
         envelope,
+        ...(typeof rec.nextWriteTokenKeyHex === "string"
+          ? { nextWriteTokenKeyHex: rec.nextWriteTokenKeyHex }
+          : {}),
         ...(typeof rec.prevEpoch === "number" ? { prevEpoch: rec.prevEpoch } : {}),
         ...(typeof rec.nextEpoch === "number" ? { nextEpoch: rec.nextEpoch } : {}),
         ...(typeof rec.payloadCid === "string" ? { payloadCid: rec.payloadCid } : {}),

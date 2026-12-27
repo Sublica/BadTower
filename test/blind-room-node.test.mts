@@ -1220,10 +1220,11 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
         store.configure({ roomId, epoch: 0, configEnvelope: badSameEpochMutation }),
       ).rejects.toThrow(/requires nextEpoch = prevEpoch \+ 1/);
 
-      // R2B-P0-02: advanceEpoch indexes payloadCid / keyBundleCid and retains wtk0!
+      // P0-01: raw nextWriteTokenKeyHex inside signed envelope MUST be rejected!
       const bundleCid = `cid:sha256:${"ab".repeat(32)}`;
       const evCid = `cid:sha256:${"cd".repeat(32)}`;
-      const txEnv = signEnvelope({
+      const wtk1Hash = `sha256:${bytesToHex(sha256Bytes(wtk1))}`;
+      const leakedTxEnv = signEnvelope({
         domain: "pactium.v1.epoch-transition",
         core: {
           v: 1,
@@ -1237,8 +1238,58 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
         },
         signers: [{ keyId: "s1", publicKey: k1.publicKey, secretKey: k1.secretKey }],
       });
+      const leakedAdv = await store.advanceEpoch({
+        envelope: leakedTxEnv,
+        nextWriteTokenKeyHex: bytesToHex(wtk1),
+      });
+      expect(leakedAdv.ok).toBe(false);
+
+      // P0-02: unsigned payloadCid/keyBundleCid not in verified.core MUST be rejected!
+      const unsignedCidEnv = signEnvelope({
+        domain: "pactium.v1.epoch-transition",
+        core: {
+          v: 1,
+          cryptoSuite: PACTIUM_CRYPTO_SUITE,
+          roomId: roomIdHex,
+          prevEpoch: 0,
+          nextEpoch: 1,
+          nextWriteTokenKeyHash: wtk1Hash,
+        },
+        signers: [{ keyId: "s1", publicKey: k1.publicKey, secretKey: k1.secretKey }],
+      });
+      const unsignedCidAdv = await store.advanceEpoch({
+        envelope: unsignedCidEnv,
+        nextWriteTokenKeyHex: bytesToHex(wtk1),
+        keyBundleCid: bundleCid,
+      });
+      expect(unsignedCidAdv.ok).toBe(false);
+
+      // P0-01 / R2B-P0-02: advanceEpoch commits nextWriteTokenKeyHash in envelope,
+      // takes private nextWriteTokenKeyHex outside envelope, never exposes it,
+      // and supports idempotent retry!
+      const txEnv = signEnvelope({
+        domain: "pactium.v1.epoch-transition",
+        core: {
+          v: 1,
+          cryptoSuite: PACTIUM_CRYPTO_SUITE,
+          roomId: roomIdHex,
+          prevEpoch: 0,
+          nextEpoch: 1,
+          nextWriteTokenKeyHash: wtk1Hash,
+          payloadCid: evCid,
+          keyBundleCid: bundleCid,
+        },
+        signers: [{ keyId: "s1", publicKey: k1.publicKey, secretKey: k1.secretKey }],
+      });
+      const badKeyAdv = await store.advanceEpoch({
+        envelope: txEnv,
+        nextWriteTokenKeyHex: bytesToHex(new Uint8Array(32).fill(0x33)),
+      });
+      expect(badKeyAdv.ok).toBe(false);
+
       const adv = await store.advanceEpoch({
         envelope: txEnv,
+        nextWriteTokenKeyHex: bytesToHex(wtk1),
         prevEpoch: 0,
         nextEpoch: 1,
         payloadCid: evCid,
@@ -1248,9 +1299,19 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
       if (!adv.ok) throw new Error(adv.reason);
       expect(adv.transition.payloadCid).toBe(evCid);
       expect(adv.transition.keyBundleCid).toBe(bundleCid);
+      expect(JSON.stringify(adv.transition)).not.toContain(bytesToHex(wtk1));
+
+      // Idempotent retry returns ok: true (P0-02).
+      const retryAdv = await store.advanceEpoch({
+        envelope: txEnv,
+        nextWriteTokenKeyHex: bytesToHex(wtk1),
+      });
+      expect(retryAdv.ok).toBe(true);
+
       const transitions = await store.listEpochTransitions();
       expect(transitions).toHaveLength(1);
       expect(transitions[0]?.keyBundleCid).toBe(bundleCid);
+      expect(JSON.stringify(transitions)).not.toContain(bytesToHex(wtk1));
 
       // R2-CARBON-P0-1: derive epoch-0 and epoch-1 blind tokens.
       const domain = utf8Encode("PACTIUM-V1/EPOCH/BLIND-TOKEN\0");

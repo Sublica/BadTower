@@ -537,7 +537,7 @@ describe("cordinary.room.v1 BlindRoom Durable Object", () => {
     expect(blobRes.status).toBe(200);
     expect(new Uint8Array(await blobRes.arrayBuffer())).toEqual(snap.blob);
 
-    // 11e. P0-2: Atomic epoch transition via POST /v1/rooms/:id/epochs evicting Carol
+    // 11e. P0-1 / P0-2 / R2-CARBON-P0-1: Atomic epoch transition via POST /v1/rooms/:id/epochs evicting Carol
     const writeTokenKey1 = new Uint8Array(randomBytes(32));
     const epochTransitionEnv = buildWrappedSnapshotEnvelope(
       "pactium.v1.epoch-transition",
@@ -545,7 +545,7 @@ describe("cordinary.room.v1 BlindRoom Durable Object", () => {
         roomId: roomIdHex,
         prevEpoch: 0,
         nextEpoch: 1,
-        nextWriteTokenKeyHex: bytesToHex(writeTokenKey1),
+        nextWriteTokenKeyHash: `sha256:${bytesToHex(sha256Bytes(writeTokenKey1))}`,
         nextQuorumPolicy: {
           mode: "threshold",
           minSigners: 2,
@@ -563,13 +563,48 @@ describe("cordinary.room.v1 BlindRoom Durable Object", () => {
         "Content-Type": "application/json",
         Authorization: `Bearer ${bearerA}`,
       },
-      body: JSON.stringify({ envelope: epochTransitionEnv }),
+      body: JSON.stringify({
+        envelope: epochTransitionEnv,
+        nextWriteTokenKeyHex: bytesToHex(writeTokenKey1),
+      }),
     });
     expect(epochRes.status).toBe(200);
+    // P0-01: GET /sync MUST NEVER expose raw nextWriteTokenKeyHex!
+    const syncAfterEpochRes = await SELF.fetch(`https://station.test/v1/rooms/${roomIdHex}/sync`, {
+      headers: { Authorization: `Bearer ${bearerA}` },
+    });
+    expect(syncAfterEpochRes.status).toBe(200);
+    const syncAfterEpochBody = await syncAfterEpochRes.text();
+    expect(syncAfterEpochBody).not.toContain(bytesToHex(writeTokenKey1));
 
-    // After epoch rotation: old key at epoch 0 is rejected (1008); new key at epoch 1 connects cleanly!
-    const staleHello = await connectRoom(roomId, bearerA, 0, nextStateRoot, validToken0);
-    expect(staleHello.first).toEqual({ type: "close", code: 1008 });
+    // After epoch rotation: bogus token at epoch 0 is rejected (1008);
+    // valid retained epoch-0 token is admitted readOnly (R2-CARBON-P0-1);
+    // new key at epoch 1 connects cleanly!
+    const wrongOldToken = new Uint8Array(32).fill(0xaa);
+    const bogusHello = await connectRoom(roomId, bearerA, 0, nextStateRoot, wrongOldToken);
+    expect(bogusHello.first).toEqual({ type: "close", code: 1008 });
+    const retainedHello = await connectRoom(roomId, bearerA, 0, initialStateRoot, validToken0);
+    expect(retainedHello.first.type).toBe("frame");
+    retainedHello.ws.send(
+      encodeRoomClientFrame({
+        kind: "room_append",
+        requestId: 99,
+        epoch: 0,
+        blindToken: validToken0,
+        parentHashes: [snap.payloadCid],
+        payloadCid: sha256Bytes(new Uint8Array([9, 9, 9])),
+        encryptedEvent: new Uint8Array([9, 9, 9]),
+      }),
+    );
+    const rejectedWrite = await retainedHello.events.take();
+    expect(rejectedWrite.type).toBe("frame");
+    if (rejectedWrite.type === "frame") {
+      expect(rejectedWrite.data.kind).toBe("room_result");
+      if (rejectedWrite.data.kind === "room_result") {
+        expect(rejectedWrite.data.outcome).toBe(ROOM_OUTCOME.rejected);
+      }
+    }
+    retainedHello.ws.close();
     const validToken1 = deriveRoomBlindToken(writeTokenKey1, roomIdHex, 1, nextStateRoot);
     const rotatedPeer = await connectRoom(roomId, bearerA, 1, nextStateRoot, validToken1);
     expect(rotatedPeer.first.type).toBe("frame");
@@ -583,7 +618,7 @@ describe("cordinary.room.v1 BlindRoom Durable Object", () => {
         roomId: roomIdHex,
         prevEpoch: 1,
         nextEpoch: 2,
-        nextWriteTokenKeyHex: bytesToHex(writeTokenKey2),
+        nextWriteTokenKeyHash: `sha256:${bytesToHex(sha256Bytes(writeTokenKey2))}`,
       },
       [
         { keyId: "alice", publicKey: aliceKey.publicKey, secretKey: aliceKey.secretKey },
@@ -596,7 +631,10 @@ describe("cordinary.room.v1 BlindRoom Durable Object", () => {
         "Content-Type": "application/json",
         Authorization: `Bearer ${bearerA}`,
       },
-      body: JSON.stringify({ envelope: carolAttemptEnv }),
+      body: JSON.stringify({
+        envelope: carolAttemptEnv,
+        nextWriteTokenKeyHex: bytesToHex(writeTokenKey2),
+      }),
     });
     expect(carolEpochRes.status).toBe(403);
 
