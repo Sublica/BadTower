@@ -36,6 +36,7 @@ import {
   utf8Encode,
   verifyMlDsa87,
   verifyQuorumEnvelope,
+  verifySnapshotProof,
   type BlindCommit,
   type DagConsistencyResult,
   type DurableObjectStorageLike,
@@ -75,6 +76,7 @@ const SNAPSHOT_KEY = "latest-snapshot";
 const SNAPSHOT_CHAIN_KEY = "snapshot-header-chain";
 const EVENT_PREFIX = "event:";
 const ANCHOR_PREFIX = "anchor:";
+const SURVIVING_ANCHORS_KEY = "surviving-compacted-anchors";
 const EPOCH_TX_PREFIX = "epoch-tx:";
 const MAX_SNAPSHOT_HEADER_CHAIN = 64;
 const MAX_ROOM_ENVELOPE_BYTES = 1_048_576;
@@ -534,26 +536,88 @@ function normalizeQuorumPolicyFromEnvelope(raw: unknown): QuorumPolicyConfig | n
 const FORBIDDEN_PUBLIC_ENVELOPE_KEY_FIELDS = new Set([
   "nextWriteTokenKeyHex",
   "writeTokenKeyHex",
+  "writeTokenKey",
+  "nextWriteTokenKey",
 ]);
 
-function hasForbiddenPublicEnvelopeKey(raw: unknown): boolean {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
-  const obj = raw as Record<string, unknown>;
-  for (const key of FORBIDDEN_PUBLIC_ENVELOPE_KEY_FIELDS) {
-    if (key in obj) return true;
-  }
-  if (obj.core && typeof obj.core === "object" && !Array.isArray(obj.core)) {
-    const coreObj = obj.core as Record<string, unknown>;
-    for (const key of FORBIDDEN_PUBLIC_ENVELOPE_KEY_FIELDS) {
-      if (key in coreObj) return true;
+const ALLOWED_SIGNATURE_ENTRY_KEYS = new Set([
+  "alg",
+  "keyId",
+  "pubkey",
+  "sig",
+]);
+
+function hasForbiddenPublicEnvelopeKey(raw: unknown, seen = new WeakSet<object>()): boolean {
+  if (raw === null || typeof raw !== "object") return false;
+  if (seen.has(raw)) return false;
+  seen.add(raw);
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (hasForbiddenPublicEnvelopeKey(item, seen)) return true;
     }
+    return false;
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const [key, value] of Object.entries(obj)) {
+    if (FORBIDDEN_PUBLIC_ENVELOPE_KEY_FIELDS.has(key)) return true;
+    if (hasForbiddenPublicEnvelopeKey(value, seen)) return true;
   }
   return false;
 }
 
+function stripForbiddenKeysDeep(raw: unknown, seen = new WeakSet<object>()): unknown {
+  if (raw === null || typeof raw !== "object") return raw;
+  if (seen.has(raw)) return raw;
+  seen.add(raw);
+  if (Array.isArray(raw)) {
+    return raw.map((item) => stripForbiddenKeysDeep(item, seen));
+  }
+  const clean: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!FORBIDDEN_PUBLIC_ENVELOPE_KEY_FIELDS.has(k)) {
+      clean[k] = stripForbiddenKeysDeep(v, seen);
+    }
+  }
+  return clean;
+}
+
+function validateSignatureEntryKeys(raw: unknown): string | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const sigs = (raw as Record<string, unknown>).signatures;
+  if (!Array.isArray(sigs)) return null;
+  for (const entry of sigs) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      return "malformed signature entry";
+    }
+    for (const field of Object.keys(entry as Record<string, unknown>)) {
+      if (!ALLOWED_SIGNATURE_ENTRY_KEYS.has(field)) {
+        return `unexpected signature entry field ${field}`;
+      }
+    }
+  }
+  return null;
+}
+
+function sanitizeSignatureEntries(raw: unknown): unknown {
+  if (!Array.isArray(raw)) return raw;
+  return raw.map((entry) => {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+      return entry;
+    }
+    const clean: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(entry as Record<string, unknown>)) {
+      if (ALLOWED_SIGNATURE_ENTRY_KEYS.has(k)) {
+        clean[k] = v;
+      }
+    }
+    return clean;
+  });
+}
+
 /**
  * Projects a parsed envelope onto its strict public shape (`R4-P0-01`),
- * stripping any unexpected wrapper fields or legacy raw write-token key fields.
+ * recursively stripping any unexpected wrapper fields, unknown signature-entry
+ * keys, or legacy raw write-token key fields.
  */
 function sanitizePublicEnvelope(raw: unknown): unknown {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
@@ -564,25 +628,17 @@ function sanitizePublicEnvelope(raw: unknown): unknown {
     typeof obj.core === "object" &&
     !Array.isArray(obj.core)
   ) {
-    const cleanCore: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(obj.core as Record<string, unknown>)) {
-      if (!FORBIDDEN_PUBLIC_ENVELOPE_KEY_FIELDS.has(k)) {
-        cleanCore[k] = v;
-      }
-    }
     return {
       v: obj.v,
       cryptoSuite: obj.cryptoSuite,
       domain: obj.domain,
-      core: cleanCore,
-      signatures: obj.signatures,
+      core: stripForbiddenKeysDeep(obj.core),
+      signatures: sanitizeSignatureEntries(obj.signatures),
     };
   }
-  const cleanFlat: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (!FORBIDDEN_PUBLIC_ENVELOPE_KEY_FIELDS.has(k)) {
-      cleanFlat[k] = v;
-    }
+  const cleanFlat = stripForbiddenKeysDeep(obj) as Record<string, unknown>;
+  if ("signatures" in cleanFlat) {
+    cleanFlat.signatures = sanitizeSignatureEntries(cleanFlat.signatures);
   }
   return cleanFlat;
 }
@@ -608,7 +664,17 @@ function verifyWrappedOrFlatEnvelope(
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return { ok: false, reason: "envelope must be a JSON object" };
   }
+  if (hasForbiddenPublicEnvelopeKey(parsed)) {
+    return {
+      ok: false,
+      reason: "public envelope must not contain raw write-token key fields anywhere inside nested objects",
+    };
+  }
   const obj = parsed as Record<string, unknown>;
+  const sigKeyErr = validateSignatureEntryKeys(obj);
+  if (sigKeyErr !== null) {
+    return { ok: false, reason: sigKeyErr };
+  }
 
   // Path A: Wrapped-core envelope `{ v: 1, cryptoSuite, domain, core, signatures }`
   if (
@@ -654,6 +720,11 @@ function verifyWrappedOrFlatEnvelope(
         return { ok: false, reason: "malformed signature entry" };
       }
       const sigObj = entry as Record<string, unknown>;
+      for (const field of Object.keys(sigObj)) {
+        if (!ALLOWED_SIGNATURE_ENTRY_KEYS.has(field)) {
+          return { ok: false, reason: `unexpected signature entry field ${field}` };
+        }
+      }
       if (sigObj.alg !== PACTIUM_SIGNATURE_ALGORITHM) {
         return { ok: false, reason: "unsupported signature algorithm" };
       }
@@ -1140,6 +1211,14 @@ export class BlindRoomStore {
         ok: false,
         failure: "invalid-proof",
         reason: "epoch transition envelope must commit nextWriteTokenKeyHash, never raw key hex",
+      };
+    }
+    const sigKeyErr = validateSignatureEntryKeys(parsedEnvelope);
+    if (sigKeyErr !== null) {
+      return {
+        ok: false,
+        failure: "invalid-proof",
+        reason: sigKeyErr,
       };
     }
     const publicEnvelope = sanitizePublicEnvelope(parsedEnvelope);
@@ -1901,10 +1980,11 @@ export class BlindRoomStore {
 
     const coveredPayloadCids = new Set<string>();
     let headerEnvelope: unknown = undefined;
-    let snapBlobCid: string;
-    let proofBlobCid: string;
+    const isPactiumSnapshotProof = rec.kind === "pactium.snapshot-proof";
 
-    if (rec.kind === "pactium.snapshot-proof") {
+    // R4-P0-05: Perform ALL read-only proof verification BEFORE writing any
+    // blobs, calling `pactium.commitSnapshot()`, or mutating room metadata.
+    if (isPactiumSnapshotProof) {
       const cp = rec.checkpoint as Record<string, unknown> | undefined;
       if (!cp || typeof cp !== "object" || Array.isArray(cp)) {
         return { ok: false, failure: "invalid-proof", reason: "missing snapshot proof checkpoint" };
@@ -1921,27 +2001,16 @@ export class BlindRoomStore {
       if (!Array.isArray(rec.deltas)) {
         return { ok: false, failure: "invalid-proof", reason: "full pactium snapshot-proof requires deltas array before pruning" };
       }
-      // Check capacity and persist ciphertext & proof blobs BEFORE committing
-      // the Pactium snapshot branch (R2A-P0-01 / R2A-P0-02).
-      const snapBlob = await this.storage.putBlock(input.encryptedSnapshot, {
-        kind: "blind-room-snapshot",
-      });
-      const proofBlob = await this.storage.putBlock(input.pactiumProofJson, {
-        kind: "blind-room-snapshot-proof",
-      });
-      snapBlobCid = String(snapBlob.cid);
-      proofBlobCid = String(proofBlob.cid);
-
-      const res = await this.pactiumFor(meta).commitSnapshot({
-        proof: rec as unknown as SnapshotProof,
-        deltas: rec.deltas as readonly SnapshotDeltaEntry[],
+      const policy = meta.policy ?? defaultPolicy(meta.roomIdHex);
+      const preVerify = verifySnapshotProof(rec as unknown as SnapshotProof, policy, {
         expectedPrevStateRoot: `sha256:${meta.stateRootHex}`,
+        deltas: rec.deltas as readonly SnapshotDeltaEntry[],
       });
-      if (!res.ok) {
+      if (!preVerify.ok) {
         return {
           ok: false,
           failure: "invalid-proof",
-          reason: res.failures.map((f) => f.code).join(", ") || "pactium snapshot proof rejected",
+          reason: preVerify.failures.map((f) => f.code).join(", ") || "pactium snapshot proof rejected",
         };
       }
       for (const d of rec.deltas) {
@@ -2017,55 +2086,21 @@ export class BlindRoomStore {
       } else if (requireSig) {
         return { ok: false, failure: "invalid-proof", reason: "snapshot quorum signature required by policy" };
       }
-
-      // Persist ciphertext & proof blobs BEFORE mutating snapshot index or metadata (A-P0-07).
-      const snapBlob = await this.storage.putBlock(input.encryptedSnapshot, {
-        kind: "blind-room-snapshot",
-      });
-      const proofBlob = await this.storage.putBlock(input.pactiumProofJson, {
-        kind: "blind-room-snapshot-proof",
-      });
-      snapBlobCid = String(snapBlob.cid);
-      proofBlobCid = String(proofBlob.cid);
     }
 
     const snapshotHeadHex = bytesToHex(input.snapshotCid);
-    const snapIndex: PersistedSnapshotIndex = {
-      epoch: input.epoch,
-      prevStateRootHex: bytesToHex(input.prevStateRoot),
-      deltaMerkleRootHex: bytesToHex(input.deltaMerkleRoot),
-      nextStateRootHex: bytesToHex(input.nextStateRoot),
-      snapshotCidHex: snapshotHeadHex,
-      blobCid: snapBlobCid,
-      blobByteLength: input.encryptedSnapshot.length,
-      proofBlobCid: proofBlobCid,
-      proofByteLength: input.pactiumProofJson.length,
-    };
 
     // Safe causal pruning plan (Astra A-P0-04 + Carbon P0-3 + R2B-P0-04 + R4-P0-05):
     // Classify covered vs remaining events FIRST without writing anchors or deleting
     // anything, preflight the COMPLETE final enriched proof JSON (proof + bounded
-    // headerChain + compactedParentHashes <= MAX_ROOM_ENVELOPE_BYTES), publish
-    // anchors + headerChain + latest-snapshot + meta, ONLY THEN delete covered
-    // delta keys and run GC!
+    // headerChain + compactedParentHashes <= MAX_ROOM_ENVELOPE_BYTES), commit
+    // Pactium + blobs + anchors + headerChain + latest-snapshot + meta ONLY AFTER
+    // preflight succeeds, and ONLY THEN delete covered delta keys and run GC!
     let reclaimedTrackedBytes = 0;
-    const retainBlockCids = new Set<string>([snapIndex.blobCid, snapIndex.proofBlobCid]);
+    const retainBlockCids = new Set<string>();
     const remainingEvents: PersistedEventIndex[] = [];
     const prunedEventIndices: PersistedEventIndex[] = [];
     const toDeleteEventKeys: Array<{ key: string; seq: number }> = [];
-
-    if (prevSnapIndex !== null) {
-      if (prevSnapIndex.blobCid !== snapIndex.blobCid) {
-        reclaimedTrackedBytes +=
-          prevSnapIndex.blobByteLength ??
-          Number((await this.storage.getBlock(prevSnapIndex.blobCid))?.byteLength ?? 0);
-      }
-      if (prevSnapIndex.proofBlobCid !== snapIndex.proofBlobCid) {
-        reclaimedTrackedBytes +=
-          prevSnapIndex.proofByteLength ??
-          Number((await this.storage.getBlock(prevSnapIndex.proofBlobCid))?.byteLength ?? 0);
-      }
-    }
 
     const eventKeys = await this.listEventKeys();
     for (const key of eventKeys) {
@@ -2102,6 +2137,23 @@ export class BlindRoomStore {
       for (const p of ev.parentHashesHex) referencedByRemaining.add(p);
     }
 
+    // R4-P0-03: Maintain durable surviving-parent causal anchors independently
+    // of the 64-entry `headerChain` eviction window.
+    const existingSurvivingRaw = await this.storage.getProtocolObject(
+      SCOPE,
+      SURVIVING_ANCHORS_KEY,
+      null,
+    );
+    const existingSurvivingAnchors = Array.isArray(existingSurvivingRaw)
+      ? existingSurvivingRaw.filter((h): h is string => typeof h === "string" && HEX_64.test(h))
+      : [];
+    const nextSurvivingAnchorsSet = new Set<string>();
+    for (const anchorHash of existingSurvivingAnchors) {
+      if (referencedByRemaining.has(anchorHash)) {
+        nextSurvivingAnchorsSet.add(anchorHash);
+      }
+    }
+
     // Always retain 100% of pruned parents referenced by surviving events (P0-03),
     // then add tips of the pruned set and remaining pruned hashes up to cap.
     const referencedByPruned = new Set<string>();
@@ -2112,6 +2164,7 @@ export class BlindRoomStore {
     for (const ev of prunedEventIndices) {
       if (referencedByRemaining.has(ev.eventHashHex)) {
         compactedParentSet.add(ev.eventHashHex);
+        nextSurvivingAnchorsSet.add(ev.eventHashHex);
       }
     }
     for (const ev of prunedEventIndices) {
@@ -2124,10 +2177,11 @@ export class BlindRoomStore {
       compactedParentSet.add(ev.eventHashHex);
     }
     const compactedParentHashes = [...compactedParentSet].sort();
+    const nextSurvivingAnchors = [...nextSurvivingAnchorsSet].sort();
 
     // Append lightweight signed SnapshotTransitionHeader (omitting `deltaCids`,
     // capped to MAX_SNAPSHOT_HEADER_CHAIN = 64) and preflight serialized byte
-    // size BEFORE mutating any state or deleting covered deltas (P0-05).
+    // size BEFORE mutating any state, writing blobs, or deleting deltas (R4-P0-05).
     const existingChain = await this.getSnapshotHeaderChain();
     const newHeader: SnapshotTransitionHeaderRecord = {
       epoch: input.epoch,
@@ -2139,24 +2193,25 @@ export class BlindRoomStore {
       ...(headerEnvelope !== undefined ? { envelope: headerEnvelope } : {}),
     };
     const nextChain = [...existingChain, newHeader].slice(-MAX_SNAPSHOT_HEADER_CHAIN);
-    // Preflight the COMPLETE final enriched outgoing proof JSON (`proof + headerChain +
-    // compactedParentHashes`) BEFORE writing any anchor, snapshot, or meta row (R4-P0-05).
-    const allCompactedAnchorsSet = new Set<string>(compactedParentHashes);
-    for (const h of nextChain) {
-      for (const parent of h.compactedParentHashes ?? []) {
-        allCompactedAnchorsSet.add(parent);
-      }
-    }
-    const allCompactedAnchors = [...allCompactedAnchorsSet].sort();
+    // Compute compactedParentHashes strictly from `chainSlice` so evicting an
+    // old header never emits unattested anchors in the outgoing proof JSON,
+    // while `anchor:<hash>` + `SURVIVING_ANCHORS_KEY` stay durable on station.
     const buildFinalEnrichedProof = (chainSlice: readonly SnapshotTransitionHeaderRecord[]): Uint8Array => {
       const enriched: Record<string, unknown> = { ...rec };
+      const anchorsInSlice = new Set<string>();
+      for (const h of chainSlice) {
+        for (const parent of h.compactedParentHashes ?? []) {
+          anchorsInSlice.add(parent);
+        }
+      }
+      const sortedAnchors = [...anchorsInSlice].sort();
       if (chainSlice.length > 1) {
         enriched.headerChain = chainSlice;
       } else {
         delete enriched.headerChain;
       }
-      if (allCompactedAnchors.length > 0) {
-        enriched.compactedParentHashes = allCompactedAnchors;
+      if (sortedAnchors.length > 0) {
+        enriched.compactedParentHashes = sortedAnchors;
       } else {
         delete enriched.compactedParentHashes;
       }
@@ -2177,6 +2232,58 @@ export class BlindRoomStore {
       };
     }
 
+    // R4-P0-05: Only commit Pactium state and persist blobs AFTER full proof
+    // verification, enrichment, and 1 MiB size preflight succeed.
+    if (isPactiumSnapshotProof) {
+      const res = await this.pactiumFor(meta).commitSnapshot({
+        proof: rec as unknown as SnapshotProof,
+        deltas: rec.deltas as readonly SnapshotDeltaEntry[],
+        expectedPrevStateRoot: `sha256:${meta.stateRootHex}`,
+      });
+      if (!res.ok) {
+        return {
+          ok: false,
+          failure: "invalid-proof",
+          reason: res.failures.map((f) => f.code).join(", ") || "pactium snapshot proof rejected",
+        };
+      }
+    }
+
+    const snapBlob = await this.storage.putBlock(input.encryptedSnapshot, {
+      kind: "blind-room-snapshot",
+    });
+    const proofBlob = await this.storage.putBlock(input.pactiumProofJson, {
+      kind: "blind-room-snapshot-proof",
+    });
+    const snapBlobCid = String(snapBlob.cid);
+    const proofBlobCid = String(proofBlob.cid);
+
+    const snapIndex: PersistedSnapshotIndex = {
+      epoch: input.epoch,
+      prevStateRootHex: bytesToHex(input.prevStateRoot),
+      deltaMerkleRootHex: bytesToHex(input.deltaMerkleRoot),
+      nextStateRootHex: bytesToHex(input.nextStateRoot),
+      snapshotCidHex: snapshotHeadHex,
+      blobCid: snapBlobCid,
+      blobByteLength: input.encryptedSnapshot.length,
+      proofBlobCid: proofBlobCid,
+      proofByteLength: input.pactiumProofJson.length,
+    };
+    retainBlockCids.add(snapIndex.blobCid);
+    retainBlockCids.add(snapIndex.proofBlobCid);
+    if (prevSnapIndex !== null) {
+      if (prevSnapIndex.blobCid !== snapIndex.blobCid) {
+        reclaimedTrackedBytes +=
+          prevSnapIndex.blobByteLength ??
+          Number((await this.storage.getBlock(prevSnapIndex.blobCid))?.byteLength ?? 0);
+      }
+      if (prevSnapIndex.proofBlobCid !== snapIndex.proofBlobCid) {
+        reclaimedTrackedBytes +=
+          prevSnapIndex.proofByteLength ??
+          Number((await this.storage.getBlock(prevSnapIndex.proofBlobCid))?.byteLength ?? 0);
+      }
+    }
+
     const nextHeadSet = new Set<string>([snapshotHeadHex]);
     for (const ev of remainingEvents) {
       if (!referencedByRemaining.has(ev.eventHashHex)) {
@@ -2195,22 +2302,24 @@ export class BlindRoomStore {
       trackedBlobBytes: nextTrackedBlobBytes,
     };
 
-    // Publish durable snapshot anchor + compacted parent anchors, headerChain,
-    // latest-snapshot, and updated meta ONLY AFTER full size preflight passes (R4-P0-05).
+    // Publish durable snapshot anchor + compacted parent anchors + surviving
+    // anchor index, headerChain, latest-snapshot, and updated meta.
     await this.storage.putProtocolObject(SCOPE, `${ANCHOR_PREFIX}${snapshotHeadHex}`, {
       epoch: input.epoch,
       nextStateRootHex: snapIndex.nextStateRootHex,
     });
-    for (const anchorHash of compactedParentHashes) {
+    const anchorsToEnsure = new Set<string>([...compactedParentHashes, ...nextSurvivingAnchors]);
+    for (const anchorHash of anchorsToEnsure) {
       await this.storage.putProtocolObject(SCOPE, `${ANCHOR_PREFIX}${anchorHash}`, {
         epoch: input.epoch,
         nextStateRootHex: snapIndex.nextStateRootHex,
       });
     }
+    await this.storage.putProtocolObject(SCOPE, SURVIVING_ANCHORS_KEY, nextSurvivingAnchors);
     await this.storage.putProtocolObject(SCOPE, SNAPSHOT_CHAIN_KEY, nextChain);
     await this.storage.putProtocolObject(SCOPE, SNAPSHOT_KEY, snapIndex);
     await this.saveMeta(updatedMeta);
-    this.meter?.rowsWritten("submit", 4 + compactedParentHashes.length);
+    this.meter?.rowsWritten("submit", 5 + anchorsToEnsure.size);
 
     // Delete covered delta keys & run GC ONLY AFTER durable snapshot publication.
     let prunedEvents = 0;
@@ -2246,7 +2355,7 @@ export class BlindRoomStore {
         nextStateRoot: input.nextStateRoot.slice(),
         snapshotCid: input.snapshotCid.slice(),
         encryptedSnapshot: input.encryptedSnapshot.slice(),
-        pactiumProofJson: input.pactiumProofJson.slice(),
+        pactiumProofJson: finalEnrichedBytes.slice(),
       },
       heads: nextHeadsHex.map(hexToBytes),
       stateRoot: input.nextStateRoot.slice(),
@@ -2833,7 +2942,9 @@ export class BlindRoomStore {
         key,
         null,
       )) as EpochTransitionRecord | null;
-      if (rec !== null) out.push(sanitizeEpochTransitionRecord(rec));
+      if (rec !== null && !hasForbiddenPublicEnvelopeKey(rec.envelope)) {
+        out.push(sanitizeEpochTransitionRecord(rec));
+      }
     }
     out.sort((a, b) => a.nextEpoch - b.nextEpoch);
     return out;
@@ -2937,6 +3048,7 @@ export class BlindRoomStore {
     if (this.storage.deleteProtocolObject) {
       await this.storage.deleteProtocolObject(SCOPE, SNAPSHOT_KEY);
       await this.storage.deleteProtocolObject(SCOPE, SNAPSHOT_CHAIN_KEY);
+      await this.storage.deleteProtocolObject(SCOPE, SURVIVING_ANCHORS_KEY);
       if (existing !== null && this.storage.listProtocolObjectKeys) {
         const dagScope = `core:dag-commit:${existing.roomIdHex}`;
         const dagKeys = await this.storage.listProtocolObjectKeys(dagScope);

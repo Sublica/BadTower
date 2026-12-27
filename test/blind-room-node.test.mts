@@ -1340,6 +1340,90 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
       });
       expect(extraWrapperRes.ok).toBe(false);
 
+      // R4-P0-01: nested writeTokenKeyHex inside core OR unknown signature-entry
+      // field MUST be rejected fail-closed!
+      const nestedEnv = signEnvelope({
+        domain: "pactium.v1.epoch-transition",
+        core: {
+          v: 1,
+          cryptoSuite: PACTIUM_CRYPTO_SUITE,
+          roomId: roomIdHex,
+          prevEpoch: 0,
+          nextEpoch: 1,
+          nextWriteTokenKeyHash: wtk1Hash,
+          payloadCid: evCid,
+          keyBundleCid: bundleCid,
+          nested: { writeTokenKeyHex: bytesToHex(wtk1) },
+        },
+        signers: [{ keyId: "s1", publicKey: k1.publicKey, secretKey: k1.secretKey }],
+      });
+      expect(
+        (
+          await store.advanceEpoch({
+            envelope: nestedEnv,
+            nextWriteTokenKeyHex: bytesToHex(wtk1),
+          })
+        ).ok,
+      ).toBe(false);
+
+      const badSigFieldEnv = {
+        ...txEnv,
+        signatures: txEnv.signatures.map((s) => ({
+          ...s,
+          writeTokenKeyHex: bytesToHex(wtk1),
+        })),
+      };
+      expect(
+        (
+          await store.advanceEpoch({
+            envelope: badSigFieldEnv,
+            nextWriteTokenKeyHex: bytesToHex(wtk1),
+          })
+        ).ok,
+      ).toBe(false);
+
+      const extraSigFieldEnv = {
+        ...txEnv,
+        signatures: txEnv.signatures.map((s) => ({
+          ...s,
+          extraSigField: "nope",
+        })),
+      };
+      expect(
+        (
+          await store.advanceEpoch({
+            envelope: extraSigFieldEnv,
+            nextWriteTokenKeyHex: bytesToHex(wtk1),
+          })
+        ).ok,
+      ).toBe(false);
+
+      // R4-P0-01: contaminated legacy epoch-tx record MUST be filtered on read.
+      const dbFiles = fs.readdirSync(dir).filter((f) => f.endsWith(".sqlite"));
+      expect(dbFiles.length).toBeGreaterThan(0);
+      const legacyDb = new DatabaseSync(path.join(dir, dbFiles[0]!));
+      const tables = legacyDb
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%objects%'")
+        .all() as Array<{ name: string }>;
+      expect(tables.length).toBeGreaterThan(0);
+      const objTable = tables[0]!.name;
+      const legacyKey = "epoch-tx:000000000099";
+      const legacyPayload = JSON.stringify({
+        prevEpoch: 98,
+        nextEpoch: 99,
+        verifiedKeyIds: ["s1"],
+        envelope: nestedEnv,
+      });
+      legacyDb
+        .prepare(`INSERT INTO ${objTable} (scope, key, value_json, updated_at) VALUES (?, ?, ?, ?)`)
+        .run("blind-room", legacyKey, legacyPayload, new Date().toISOString());
+      const afterLegacy = await store.listEpochTransitions();
+      expect(afterLegacy.some((t) => t.nextEpoch === 99)).toBe(false);
+      legacyDb
+        .prepare(`DELETE FROM ${objTable} WHERE scope = ? AND key = ?`)
+        .run("blind-room", legacyKey);
+      legacyDb.close();
+
       const transitions = await store.listEpochTransitions();
       expect(transitions).toHaveLength(1);
       expect(transitions[0]?.keyBundleCid).toBe(bundleCid);
@@ -1390,6 +1474,152 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
       });
       expect(staleAppend.ok).toBe(false);
       if (!staleAppend.ok) expect(staleAppend.failure).toBe("epoch-mismatch");
+    } finally {
+      await store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("R4-P0-05/03: rejects oversized enriched snapshot proof before mutating state and returns enriched proof consistently", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "badtower-r4-p0-05-"));
+    const { store } = createNodeSqliteBlindRoomStore({ dataDir: dir });
+    try {
+      const roomId = new Uint8Array(32).fill(0x5b);
+      const wtk = new Uint8Array(32).fill(0x6c);
+      await store.configure({
+        roomId,
+        writeTokenKey: wtk,
+        snapshotPolicy: { requireQuorumSignature: false, pruneIntermediateDeltas: true },
+      });
+      const r0 = new Uint8Array(32);
+      const tokenFor = (root: Uint8Array): Uint8Array => {
+        const domain = utf8Encode("PACTIUM-V1/EPOCH/BLIND-TOKEN\0");
+        const roomHex = bytesToHex(roomId);
+        const ep = new Uint8Array(8);
+        const msg = new Uint8Array(domain.length + roomHex.length + 1 + 8 + root.length);
+        let o = 0;
+        msg.set(domain, o); o += domain.length;
+        msg.set(utf8Encode(roomHex), o); o += roomHex.length;
+        msg[o++] = 0;
+        msg.set(ep, o); o += 8;
+        msg.set(root, o);
+        return hmacSha256Bytes(wtk, msg);
+      };
+      const cid1 = new Uint8Array(32).fill(0x11);
+      const ev1 = await store.appendBinaryEvent({
+        epoch: 0,
+        parentHashes: [],
+        payloadCid: cid1,
+        blindToken: tokenFor(r0),
+        encryptedEvent: new Uint8Array(64).fill(0xaa),
+      });
+      expect(ev1.ok).toBe(true);
+      if (!ev1.ok) throw new Error(ev1.reason);
+
+      const cid2 = new Uint8Array(32).fill(0x22);
+      const ev2 = await store.appendBinaryEvent({
+        epoch: 0,
+        parentHashes: [ev1.event.eventHash],
+        payloadCid: cid2,
+        blindToken: tokenFor(r0),
+        encryptedEvent: new Uint8Array(64).fill(0xbb),
+      });
+      expect(ev2.ok).toBe(true);
+      if (!ev2.ok) throw new Error(ev2.reason);
+
+      const deltaMerkleRoot = computeBinaryMerkleRoot([cid1]);
+      const snapCid = new Uint8Array(32).fill(0x99);
+      const nextStateRoot = computeBinaryNextStateRoot(r0, deltaMerkleRoot, snapCid);
+      const validProofJson = utf8Encode(
+        JSON.stringify({
+          prevStateRoot: [...r0],
+          deltaMerkleRoot: [...deltaMerkleRoot],
+          nextStateRoot: [...nextStateRoot],
+          snapshotCid: [...snapCid],
+          deltaCids: [[...cid1]],
+        }),
+      );
+      const snapRes = await store.commitBinarySnapshot({
+        epoch: 0,
+        blindToken: tokenFor(r0),
+        prevStateRoot: r0,
+        deltaMerkleRoot,
+        nextStateRoot,
+        snapshotCid: snapCid,
+        encryptedSnapshot: new Uint8Array(64).fill(0xcc),
+        pactiumProofJson: validProofJson,
+      });
+      expect(snapRes.ok).toBe(true);
+      if (!snapRes.ok) throw new Error(snapRes.reason);
+
+      // R4-P0-05: Returned proof MUST be the exact enriched proof containing
+      // canonical `compactedParentHashes` matching ev1's hash.
+      const returnedProof = JSON.parse(
+        new TextDecoder().decode(snapRes.snapshot.pactiumProofJson),
+      ) as Record<string, unknown>;
+      expect(returnedProof.compactedParentHashes).toEqual([bytesToHex(ev1.event.eventHash)]);
+
+      // R4-P0-03: surviving-parent causal anchor is persisted independently of headerChain!
+      const anchorDbFiles = fs.readdirSync(dir).filter((f) => f.endsWith(".sqlite"));
+      expect(anchorDbFiles.length).toBeGreaterThan(0);
+      const anchorDb = new DatabaseSync(path.join(dir, anchorDbFiles[0]!));
+      const anchorTables = anchorDb
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%objects%'")
+        .all() as Array<{ name: string }>;
+      const survivingRow = anchorDb
+        .prepare(`SELECT value_json FROM ${anchorTables[0]!.name} WHERE scope = ? AND key = ?`)
+        .get("blind-room", "surviving-compacted-anchors") as { value_json: string } | undefined;
+      anchorDb.close();
+      expect(survivingRow).toBeDefined();
+      expect(JSON.parse(survivingRow!.value_json)).toEqual([bytesToHex(ev1.event.eventHash)]);
+
+      // R4-P0-05: Raw proof JSON strictly under 1 MiB that crosses 1 MiB once
+      // enriched with `compactedParentHashes` (covering ev2) MUST fail closed
+      // with `payload-too-large` BEFORE writing any snapshot blob or mutating meta/stateRoot!
+      const cid3 = new Uint8Array(32).fill(0x33);
+      const ev3 = await store.appendBinaryEvent({
+        epoch: 0,
+        parentHashes: [ev2.event.eventHash],
+        payloadCid: cid3,
+        blindToken: tokenFor(nextStateRoot),
+        encryptedEvent: new Uint8Array(64).fill(0xee),
+      });
+      expect(ev3.ok).toBe(true);
+      if (!ev3.ok) throw new Error(ev3.reason);
+
+      const deltaMerkleRoot2 = computeBinaryMerkleRoot([cid2]);
+      const nextSnapCid = new Uint8Array(32).fill(0xaa);
+      const nextRoot2 = computeBinaryNextStateRoot(nextStateRoot, deltaMerkleRoot2, nextSnapCid);
+      const baseBadProof = {
+        prevStateRoot: [...nextStateRoot],
+        deltaMerkleRoot: [...deltaMerkleRoot2],
+        nextStateRoot: [...nextRoot2],
+        snapshotCid: [...nextSnapCid],
+        deltaCids: [[...cid2]],
+        pad: "",
+      };
+      const baseLen = utf8Encode(JSON.stringify(baseBadProof)).length;
+      baseBadProof.pad = "x".repeat(1_048_550 - baseLen);
+      const badProofJson = utf8Encode(JSON.stringify(baseBadProof));
+      expect(badProofJson.length).toBeLessThanOrEqual(1_048_576);
+      const badSnapRes = await store.commitBinarySnapshot({
+        epoch: 0,
+        blindToken: tokenFor(nextStateRoot),
+        prevStateRoot: nextStateRoot,
+        deltaMerkleRoot: deltaMerkleRoot2,
+        nextStateRoot: nextRoot2,
+        snapshotCid: nextSnapCid,
+        encryptedSnapshot: new Uint8Array(64).fill(0xdd),
+        pactiumProofJson: badProofJson,
+      });
+      expect(badSnapRes.ok).toBe(false);
+      if (!badSnapRes.ok) {
+        expect(badSnapRes.failure).toBe("payload-too-large");
+      }
+      const infoAfterFail = await store.info();
+      expect(infoAfterFail.stateRootHex).toBe(bytesToHex(nextStateRoot));
+      const latestSnapMeta = await store.getLatestBinarySnapshotMeta();
+      expect(latestSnapMeta?.snapshotCidHex).toBe(bytesToHex(snapCid));
     } finally {
       await store.close();
       fs.rmSync(dir, { recursive: true, force: true });
