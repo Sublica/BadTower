@@ -1308,6 +1308,38 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
       });
       expect(retryAdv.ok).toBe(true);
 
+      // R4-P0-02: idempotent retry MUST reject mismatched override fields!
+      const badRetryPrev = await store.advanceEpoch({
+        envelope: txEnv,
+        nextWriteTokenKeyHex: bytesToHex(wtk1),
+        prevEpoch: 99,
+      });
+      expect(badRetryPrev.ok).toBe(false);
+      const badRetryCid = await store.advanceEpoch({
+        envelope: txEnv,
+        nextWriteTokenKeyHex: bytesToHex(wtk1),
+        keyBundleCid: `cid:sha256:${"ff".repeat(32)}`,
+      });
+      expect(badRetryCid.ok).toBe(false);
+
+      // R4-P0-01: wrapped envelope smuggling nextWriteTokenKeyHex at wrapper level
+      // OR unexpected outer wrapper fields MUST be rejected fail-closed!
+      const smuggledWrapperEnv = {
+        ...txEnv,
+        nextWriteTokenKeyHex: bytesToHex(wtk1),
+      };
+      const smuggledWrapperRes = await store.advanceEpoch({
+        envelope: smuggledWrapperEnv,
+        nextWriteTokenKeyHex: bytesToHex(wtk1),
+      });
+      expect(smuggledWrapperRes.ok).toBe(false);
+
+      const extraWrapperRes = await store.advanceEpoch({
+        envelope: { ...txEnv, unexpectedOuter: "bad" },
+        nextWriteTokenKeyHex: bytesToHex(wtk1),
+      });
+      expect(extraWrapperRes.ok).toBe(false);
+
       const transitions = await store.listEpochTransitions();
       expect(transitions).toHaveLength(1);
       expect(transitions[0]?.keyBundleCid).toBe(bundleCid);

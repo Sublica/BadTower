@@ -209,6 +209,29 @@ export class BlindRoom extends DurableObject<Env> {
         };
       }
       const rec = parsed as Record<string, unknown>;
+      // R4-P0-01: Never treat a wrapper body carrying private/control fields as
+      // a bare public envelope — require an explicit `rec.envelope` object.
+      if (rec.envelope === undefined) {
+        if (
+          "nextWriteTokenKeyHex" in rec ||
+          "writeTokenKeyHex" in rec ||
+          "epochAuthKeyHex" in rec ||
+          "prevEpoch" in rec ||
+          "nextEpoch" in rec ||
+          "payloadCid" in rec ||
+          "keyBundleCid" in rec
+        ) {
+          return {
+            ok: false,
+            status: 400,
+            bodyJson: JSON.stringify({
+              ok: false,
+              failure: "invalid-request",
+              error: "epoch transition body with private/control fields must provide explicit envelope object",
+            }),
+          };
+        }
+      }
       const envelope = rec.envelope ?? rec;
       const outcome = await this.store.advanceEpoch({
         envelope,
