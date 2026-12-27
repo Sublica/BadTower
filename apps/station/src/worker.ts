@@ -33,7 +33,7 @@ export { BlindRoom } from "./room";
 
 const BIND_NOT_AFTER_HEADER = "x-badtower-bind-not-after";
 const ROOM_ROUTE = /^\/v1\/rooms\/([0-9a-f]{64})(?:\/(config|epochs|commits|snapshots|sync|revoke|blobs\/(cid:sha256:[0-9a-f]{64})))?$/;
-const MAX_ROOM_CONFIG_JSON_BYTES = 131_072;
+const MAX_ROOM_CONFIG_JSON_BYTES = 1_048_576;
 const MAX_ROOM_COMMIT_JSON_BYTES = 1_048_576;
 const MAX_ROOM_SNAPSHOT_JSON_BYTES = 3_145_728;
 

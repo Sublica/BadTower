@@ -212,6 +212,10 @@ export class BlindRoom extends DurableObject<Env> {
       const envelope = rec.envelope ?? rec;
       const outcome = await this.store.advanceEpoch({
         envelope,
+        ...(typeof rec.prevEpoch === "number" ? { prevEpoch: rec.prevEpoch } : {}),
+        ...(typeof rec.nextEpoch === "number" ? { nextEpoch: rec.nextEpoch } : {}),
+        ...(typeof rec.payloadCid === "string" ? { payloadCid: rec.payloadCid } : {}),
+        ...(typeof rec.keyBundleCid === "string" ? { keyBundleCid: rec.keyBundleCid } : {}),
         ...(typeof rec.epochAuthKeyHex === "string" ? { epochAuthKeyHex: rec.epochAuthKeyHex } : {}),
       });
       if (!outcome.ok) {
@@ -222,7 +226,15 @@ export class BlindRoom extends DurableObject<Env> {
           bodyJson: JSON.stringify({ ok: false, failure: outcome.failure, error: outcome.reason }),
         };
       }
-      return { ok: true, status: 200, bodyJson: JSON.stringify({ ok: true, info: outcome.info }) };
+      return {
+        ok: true,
+        status: 200,
+        bodyJson: JSON.stringify({
+          ok: true,
+          info: outcome.info,
+          ...(outcome.transition !== undefined ? { transition: outcome.transition } : {}),
+        }),
+      };
     });
   }
 
@@ -343,6 +355,7 @@ export class BlindRoom extends DurableObject<Env> {
         binaryEvents,
         latestBinarySnapshot,
         snapshotHeaderChain,
+        epochTransitions,
       ] = await Promise.all([
         this.store.info(),
         this.store.getPactiumHeads(),
@@ -351,6 +364,7 @@ export class BlindRoom extends DurableObject<Env> {
         this.store.listBinaryEventsSummary(),
         this.store.getLatestBinarySnapshotMeta(),
         this.store.getSnapshotHeaderChain(),
+        this.store.listEpochTransitions(),
       ]);
       return JSON.stringify({
         info,
@@ -361,6 +375,7 @@ export class BlindRoom extends DurableObject<Env> {
         binaryEvents,
         latestBinarySnapshot,
         snapshotHeaderChain,
+        epochTransitions,
       });
     });
   }

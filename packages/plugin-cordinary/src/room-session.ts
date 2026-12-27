@@ -32,7 +32,7 @@ const CLOSE_REVOKED = 4001;
 
 type RoomAttachment =
   | { state: "awaiting-hello"; roomIdHex: string }
-  | { state: "ready"; roomIdHex: string; lastAckSeq: number };
+  | { state: "ready"; roomIdHex: string; lastAckSeq: number; readOnly?: boolean };
 
 export interface CordinaryRoomDeps {
   readonly ctx: DurableObjectState;
@@ -177,6 +177,7 @@ export class CordinaryRoom {
       state: "ready",
       roomIdHex: att.roomIdHex,
       lastAckSeq: 0,
+      ...(admitted.readOnly === true ? { readOnly: true } : {}),
     } satisfies RoomAttachment);
     this.send(ws, {
       kind: "room_ready",
@@ -211,6 +212,15 @@ export class CordinaryRoom {
     try {
       switch (frame.kind) {
         case "room_append": {
+          if (att.readOnly === true) {
+            this.send(ws, {
+              kind: "room_result",
+              requestId: frame.requestId,
+              outcome: ROOM_OUTCOME.rejected,
+              failureClass: ROOM_FAILURE_CLASS.epochMismatch,
+            });
+            return;
+          }
           const outcome = await this.deps.store.appendBinaryEvent({
             epoch: frame.epoch,
             blindToken: frame.blindToken,
@@ -302,6 +312,15 @@ export class CordinaryRoom {
           return;
         }
         case "room_snapshot_commit": {
+          if (att.readOnly === true) {
+            this.send(ws, {
+              kind: "room_result",
+              requestId: frame.requestId,
+              outcome: ROOM_OUTCOME.rejected,
+              failureClass: ROOM_FAILURE_CLASS.epochMismatch,
+            });
+            return;
+          }
           const outcome = await this.deps.store.commitBinarySnapshot({
             epoch: frame.epoch,
             blindToken: frame.blindToken,

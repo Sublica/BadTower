@@ -44,6 +44,7 @@ import {
   generateMlDsa87KeyPair,
   hashBytes,
   hexToBytes,
+  hmacSha256Bytes,
   parseStrictCanonicalJson,
   protocolHash,
   sha256Bytes,
@@ -1109,10 +1110,193 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
       const syncedAfterS2 = await store.syncBinary({ knownHeads: [], fromEpoch: 0, limit: 16 });
       expect(syncedAfterS2.snapshot).not.toBeNull();
       const parsedProof = JSON.parse(new TextDecoder().decode(syncedAfterS2.snapshot!.pactiumProofJson)) as {
-        headerChain?: unknown[];
+        headerChain?: Array<{ deltaCids?: unknown; compactedParentHashes?: string[] }>;
+        compactedParentHashes?: string[];
       };
       expect(Array.isArray(parsedProof.headerChain)).toBe(true);
       expect(parsedProof.headerChain).toHaveLength(2);
+      // R2-CARBON-P1-1: historical headers omit deltaCids.
+      for (const h of parsedProof.headerChain ?? []) {
+        expect("deltaCids" in h).toBe(false);
+      }
+      // R2B-P0-04: compactedParentHashes are persisted and emitted on sync.
+      expect(Array.isArray(parsedProof.compactedParentHashes)).toBe(true);
+      expect(parsedProof.compactedParentHashes).toContain(bytesToHex(a1.event.eventHash));
+
+      // Concurrent late event referencing pruned parent h1 MUST succeed via durable anchor.
+      const p5 = new TextEncoder().encode("late-concurrent-on-pruned-h1");
+      const cid5 = sha256Bytes(p5);
+      const a5 = await store.appendBinaryEvent({
+        epoch: 0,
+        blindToken: token,
+        parentHashes: [a1.event.eventHash],
+        payloadCid: cid5,
+        encryptedEvent: p5,
+      });
+      expect(a5.ok).toBe(true);
+    } finally {
+      await store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("retains historicalWriteTokenKeys for readOnly HELLO, indexes epoch transition CIDs, and blocks unsigned /config injection (R2-CARBON-P0-1, R2-CARBON-P0-2, R2B-P0-02)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "badtower-r2-carbon-"));
+    const { store } = createNodeSqliteBlindRoomStore({ dataDir: dir });
+
+    try {
+      const roomId = new Uint8Array(randomBytes(32));
+      const roomIdHex = bytesToHex(roomId);
+      const r0 = new Uint8Array(32).fill(0x09);
+      const wtk0 = new Uint8Array(32).fill(0x11);
+      const wtk1 = new Uint8Array(32).fill(0x22);
+      const k1 = generateMlDsa87KeyPair();
+      const eligibleSigners = [
+        { keyId: "s1", alg: PACTIUM_SIGNATURE_ALGORITHM, pubkey: encodeStandardBase64(k1.publicKey) },
+      ];
+      await store.configure({
+        roomId,
+        epoch: 0,
+        stateRoot: r0,
+        writeTokenKey: wtk0,
+        requireEpochBlindToken: true,
+        requireQuorumOnEpochAdvance: true,
+        quorumPolicy: { mode: "threshold", minSigners: 1, eligibleSigners },
+      });
+
+      // R2-CARBON-P0-2: unsigned body fields alongside valid envelope MUST be rejected!
+      const replayEnv = signEnvelope({
+        domain: ENVELOPE_DOMAIN_ROOM_CONFIG,
+        core: { v: 1, cryptoSuite: PACTIUM_CRYPTO_SUITE, roomId: roomIdHex, prevEpoch: 0, nextEpoch: 0 },
+        signers: [{ keyId: "s1", publicKey: k1.publicKey, secretKey: k1.secretKey }],
+      });
+      await expect(
+        store.configure({
+          roomId,
+          epoch: 0,
+          configEnvelope: replayEnv,
+          requireEpochBlindToken: false,
+        }),
+      ).rejects.toThrow(/unsigned requireEpochBlindToken override rejected/);
+      await expect(
+        store.configure({
+          roomId,
+          epoch: 0,
+          configEnvelope: replayEnv,
+          requireQuorumOnEpochAdvance: false,
+        }),
+      ).rejects.toThrow(/unsigned requireQuorumOnEpochAdvance override rejected/);
+      await expect(
+        store.configure({
+          roomId,
+          epoch: 0,
+          configEnvelope: replayEnv,
+          epochAuthKey: new Uint8Array(32).fill(0x99),
+        }),
+      ).rejects.toThrow(/unsigned epochAuthKey override rejected/);
+      await expect(
+        store.configure({
+          roomId,
+          epoch: 0,
+          configEnvelope: replayEnv,
+          replacePolicy: true,
+        }),
+      ).rejects.toThrow(/unsigned replacePolicy override rejected/);
+
+      // Non-idempotent policy change with nextEpoch === prevEpoch MUST be rejected!
+      const badSameEpochMutation = signEnvelope({
+        domain: ENVELOPE_DOMAIN_ROOM_CONFIG,
+        core: {
+          v: 1,
+          cryptoSuite: PACTIUM_CRYPTO_SUITE,
+          roomId: roomIdHex,
+          prevEpoch: 0,
+          nextEpoch: 0,
+          requireEpochBlindToken: false,
+        },
+        signers: [{ keyId: "s1", publicKey: k1.publicKey, secretKey: k1.secretKey }],
+      });
+      await expect(
+        store.configure({ roomId, epoch: 0, configEnvelope: badSameEpochMutation }),
+      ).rejects.toThrow(/requires nextEpoch = prevEpoch \+ 1/);
+
+      // R2B-P0-02: advanceEpoch indexes payloadCid / keyBundleCid and retains wtk0!
+      const bundleCid = `cid:sha256:${"ab".repeat(32)}`;
+      const evCid = `cid:sha256:${"cd".repeat(32)}`;
+      const txEnv = signEnvelope({
+        domain: "pactium.v1.epoch-transition",
+        core: {
+          v: 1,
+          cryptoSuite: PACTIUM_CRYPTO_SUITE,
+          roomId: roomIdHex,
+          prevEpoch: 0,
+          nextEpoch: 1,
+          nextWriteTokenKeyHex: bytesToHex(wtk1),
+          payloadCid: evCid,
+          keyBundleCid: bundleCid,
+        },
+        signers: [{ keyId: "s1", publicKey: k1.publicKey, secretKey: k1.secretKey }],
+      });
+      const adv = await store.advanceEpoch({
+        envelope: txEnv,
+        prevEpoch: 0,
+        nextEpoch: 1,
+        payloadCid: evCid,
+        keyBundleCid: bundleCid,
+      });
+      expect(adv.ok).toBe(true);
+      if (!adv.ok) throw new Error(adv.reason);
+      expect(adv.transition.payloadCid).toBe(evCid);
+      expect(adv.transition.keyBundleCid).toBe(bundleCid);
+      const transitions = await store.listEpochTransitions();
+      expect(transitions).toHaveLength(1);
+      expect(transitions[0]?.keyBundleCid).toBe(bundleCid);
+
+      // R2-CARBON-P0-1: derive epoch-0 and epoch-1 blind tokens.
+      const domain = utf8Encode("PACTIUM-V1/EPOCH/BLIND-TOKEN\0");
+      const tokFor = (key: Uint8Array, epoch: number): Uint8Array => {
+        const ep = new Uint8Array(8);
+        new DataView(ep.buffer).setBigUint64(0, BigInt(epoch), false);
+        const msg = new Uint8Array(domain.length + roomIdHex.length + 1 + 8 + r0.length);
+        let o = 0;
+        msg.set(domain, o); o += domain.length;
+        msg.set(utf8Encode(roomIdHex), o); o += roomIdHex.length;
+        msg[o++] = 0;
+        msg.set(ep, o); o += 8;
+        msg.set(r0, o);
+        return hmacSha256Bytes(key, msg);
+      };
+      const tok0 = tokFor(wtk0, 0);
+      const tok1 = tokFor(wtk1, 1);
+
+      const oldPeerHello = await store.admitHello({ roomId, epoch: 0, stateRoot: r0, blindToken: tok0 });
+      expect(oldPeerHello.ok).toBe(true);
+      if (!oldPeerHello.ok) throw new Error(oldPeerHello.reason);
+      expect(oldPeerHello.readOnly).toBe(true);
+
+      const badOldPeerHello = await store.admitHello({
+        roomId,
+        epoch: 0,
+        stateRoot: r0,
+        blindToken: new Uint8Array(32).fill(0xfe),
+      });
+      expect(badOldPeerHello.ok).toBe(false);
+
+      const curPeerHello = await store.admitHello({ roomId, epoch: 1, stateRoot: r0, blindToken: tok1 });
+      expect(curPeerHello.ok).toBe(true);
+      if (!curPeerHello.ok) throw new Error(curPeerHello.reason);
+      expect(curPeerHello.readOnly).toBeUndefined();
+
+      // Writes at old epoch 0 MUST still be rejected with epoch-mismatch!
+      const staleAppend = await store.appendBinaryEvent({
+        epoch: 0,
+        blindToken: tok0,
+        parentHashes: [],
+        payloadCid: sha256Bytes(new Uint8Array([1, 2, 3])),
+        encryptedEvent: new Uint8Array([1, 2, 3]),
+      });
+      expect(staleAppend.ok).toBe(false);
+      if (!staleAppend.ok) expect(staleAppend.failure).toBe("epoch-mismatch");
     } finally {
       await store.close();
       fs.rmSync(dir, { recursive: true, force: true });

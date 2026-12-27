@@ -56,6 +56,7 @@ export type {
   BlindRoomFailureClass,
   BlindRoomInfo,
   BlindRoomStoreOptions,
+  EpochTransitionRecord,
   SnapshotTransitionHeaderRecord,
   StoredBinaryRoomEvent,
   StoredBinaryRoomSnapshot,

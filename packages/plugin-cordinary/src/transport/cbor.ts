@@ -132,15 +132,17 @@ export class CborReader {
     const { major, info } = this.head();
     if (major !== 5) throw new CborError("expected map");
     const count = this.argument(info);
+    if (count > MAX_SKIP_ITEMS) throw new CborError("map exceeds item budget");
     const entries: Array<{ key: number; value: Uint8Array }> = [];
+    const budget = { remaining: MAX_SKIP_ITEMS };
     let previous = -1;
     for (let i = 0; i < count; i += 1) {
       const key = this.uint();
       if (key <= previous) throw new CborError("unordered or duplicate label");
       previous = key;
       const start = this.pos;
-      // Walk one complete value without copying.
-      this.skipValue();
+      // Walk one complete value without copying under a single frame-wide budget.
+      this.skipValue(0, budget);
       entries.push({ key, value: this.buf.subarray(start, this.pos) });
     }
     return entries;

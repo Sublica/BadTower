@@ -11,8 +11,9 @@ import { CborError, CborReader, CborWriter } from "./transport/cbor";
 
 export const MAX_ROOM_PARENTS = 16;
 export const MAX_ROOM_EVENT_BYTES = 524_288;
+export const MAX_ROOM_ENVELOPE_BYTES = 1_048_576;
 export const MAX_ROOM_SNAPSHOT_BYTES = 2_097_152;
-export const MAX_ROOM_FRAME_BYTES = MAX_ROOM_SNAPSHOT_BYTES + 16_384;
+export const MAX_ROOM_FRAME_BYTES = MAX_ROOM_SNAPSHOT_BYTES + MAX_ROOM_ENVELOPE_BYTES + 16_384;
 export const MAX_ROOM_REQUEST_ID = 4_294_967_295;
 export const MAX_ROOM_RETRY_AFTER_MS = 60_000;
 
@@ -198,7 +199,7 @@ export function decodeRoomClientFrame(buf: Uint8Array): RoomClientFrame {
         encryptedEvent: bytesField(map, 6, { min: 1, max: MAX_ROOM_EVENT_BYTES }),
       };
       if (map.has(7)) {
-        frame.pactiumEnvelopeJson = bytesField(map, 7, { min: 1, max: MAX_ROOM_EVENT_BYTES });
+        frame.pactiumEnvelopeJson = bytesField(map, 7, { min: 1, max: MAX_ROOM_ENVELOPE_BYTES });
       }
       return frame;
     }
@@ -224,7 +225,7 @@ export function decodeRoomClientFrame(buf: Uint8Array): RoomClientFrame {
         nextStateRoot: bytesField(map, 6, 32),
         snapshotCid: bytesField(map, 7, 32),
         encryptedSnapshot: bytesField(map, 8, { min: 1, max: MAX_ROOM_SNAPSHOT_BYTES }),
-        pactiumProofJson: bytesField(map, 9, { min: 1, max: MAX_ROOM_EVENT_BYTES }),
+        pactiumProofJson: bytesField(map, 9, { min: 1, max: MAX_ROOM_ENVELOPE_BYTES }),
       };
     }
     case 36: {
@@ -279,7 +280,7 @@ export function decodeRoomStationFrame(buf: Uint8Array): RoomStationFrame {
         stateRoot: bytesField(map, 7, 32),
       };
       if (map.has(8)) {
-        frame.pactiumEnvelopeJson = bytesField(map, 8, { min: 1, max: MAX_ROOM_EVENT_BYTES });
+        frame.pactiumEnvelopeJson = bytesField(map, 8, { min: 1, max: MAX_ROOM_ENVELOPE_BYTES });
       }
       return frame;
     }
@@ -293,7 +294,7 @@ export function decodeRoomStationFrame(buf: Uint8Array): RoomStationFrame {
         nextStateRoot: bytesField(map, 4, 32),
         snapshotCid: bytesField(map, 5, 32),
         encryptedSnapshot: bytesField(map, 6, { min: 1, max: MAX_ROOM_SNAPSHOT_BYTES }),
-        pactiumProofJson: bytesField(map, 7, { min: 1, max: MAX_ROOM_EVENT_BYTES }),
+        pactiumProofJson: bytesField(map, 7, { min: 1, max: MAX_ROOM_ENVELOPE_BYTES }),
       };
     }
     case 52: {
