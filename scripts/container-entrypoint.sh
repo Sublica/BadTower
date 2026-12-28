@@ -18,6 +18,23 @@ BADTOWER_MAILBOX_CAPACITY_BYTES="${BADTOWER_MAILBOX_CAPACITY_BYTES:-1000000000}"
 BADTOWER_ALLOW_PLAINTEXT="${BADTOWER_ALLOW_PLAINTEXT:-false}"
 BADTOWER_STATION_KEY="${BADTOWER_STATION_KEY:-}"
 BADTOWER_METRICS_KEY="${BADTOWER_METRICS_KEY:-}"
+BADTOWER_STATION_KEY_FILE="${BADTOWER_STATION_KEY_FILE:-}"
+BADTOWER_METRICS_KEY_FILE="${BADTOWER_METRICS_KEY_FILE:-}"
+
+read_secret_file() {
+  file_path="$1"
+  label="$2"
+  if [ ! -f "$file_path" ]; then
+    echo "badtower: missing secret file for $label" >&2
+    exit 1
+  fi
+  val=$(tr -d '\r\n' < "$file_path")
+  if [ -z "$val" ]; then
+    echo "badtower: empty secret file for $label" >&2
+    exit 1
+  fi
+  printf '%s' "$val"
+}
 
 if [ -f "$VARS_FILE" ]; then
   while IFS= read -r raw_line || [ -n "$raw_line" ]; do
@@ -37,10 +54,19 @@ if [ -f "$VARS_FILE" ]; then
           BADTOWER_ALLOW_PLAINTEXT) BADTOWER_ALLOW_PLAINTEXT="$val" ;;
           BADTOWER_STATION_KEY) BADTOWER_STATION_KEY="$val" ;;
           BADTOWER_METRICS_KEY) BADTOWER_METRICS_KEY="$val" ;;
+          BADTOWER_STATION_KEY_FILE) BADTOWER_STATION_KEY_FILE="$val" ;;
+          BADTOWER_METRICS_KEY_FILE) BADTOWER_METRICS_KEY_FILE="$val" ;;
         esac
         ;;
     esac
   done < "$VARS_FILE"
+fi
+
+if [ -z "$BADTOWER_STATION_KEY" ] && [ -n "$BADTOWER_STATION_KEY_FILE" ]; then
+  BADTOWER_STATION_KEY=$(read_secret_file "$BADTOWER_STATION_KEY_FILE" "BADTOWER_STATION_KEY")
+fi
+if [ -z "$BADTOWER_METRICS_KEY" ] && [ -n "$BADTOWER_METRICS_KEY_FILE" ]; then
+  BADTOWER_METRICS_KEY=$(read_secret_file "$BADTOWER_METRICS_KEY_FILE" "BADTOWER_METRICS_KEY")
 fi
 
 if [ -z "$BADTOWER_STATION_KEY" ] || [ -z "$BADTOWER_METRICS_KEY" ]; then

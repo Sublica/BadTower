@@ -13,8 +13,22 @@ export {
   toBase64Url,
   toHex,
 } from "./encoding";
-export { emptyNoStore, readBoundedBody, secureResponse } from "./http";
+export { MAX_HTTP_BODY_BYTES, emptyNoStore, readBoundedBody, secureResponse } from "./http";
 export type { BodyRead } from "./http";
+export {
+  DEFAULT_MAX_RATE_LIMIT_KEYS,
+  SlidingBurstLimiter,
+  isLoopbackIp,
+  parseTrustedProxies,
+  resolveClientIp,
+} from "./rate-limit";
+export type {
+  ClientIpOptions,
+  RateLimitDecision,
+  RateLimitRejected,
+  RateLimitResult,
+  SlidingBurstLimiterOptions,
+} from "./rate-limit";
 export { CostMetrics, METRICS, OPERATIONS, STORE_OPERATIONS } from "./metrics";
 export type { Operation } from "./metrics";
 export {
@@ -47,6 +61,7 @@ export {
   computeBinaryMerkleRoot,
   computeBinaryNextStateRoot,
   createDurableObjectBlindRoomStore,
+  prepareChronologicalSnapshotPolicy,
 } from "./blind-room";
 export type {
   BinaryAppendOutcome,

@@ -1,3 +1,5 @@
+export const MAX_HTTP_BODY_BYTES = 1_048_576;
+
 export type BodyRead =
   | { kind: "ok"; bytes: Uint8Array }
   | { kind: "too-large" }
@@ -27,14 +29,37 @@ export function secureResponse(
 }
 
 export async function readBoundedBody(request: Request, maxBytes: number): Promise<BodyRead> {
+  const declaredLength = request.headers.get("Content-Length");
+  if (declaredLength !== null) {
+    const trimmed = declaredLength.trim();
+    if (/^\d+$/u.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (Number.isSafeInteger(parsed) && parsed > maxBytes) {
+        try {
+          await request.body?.cancel();
+        } catch {
+          // Best-effort cancellation on fast-reject.
+        }
+        return { kind: "too-large" };
+      }
+    }
+  }
   if (request.body === null) return { kind: "ok", bytes: new Uint8Array(0) };
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
     for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
+      const result: unknown = await reader.read();
+      if (result === null || typeof result !== "object") {
+        return { kind: "read-error" };
+      }
+      const done: unknown = Reflect.get(result, "done");
+      if (done === true) break;
+      const value: unknown = Reflect.get(result, "value");
+      if (!(value instanceof Uint8Array)) {
+        return { kind: "read-error" };
+      }
       total += value.length;
       if (total > maxBytes) {
         await reader.cancel();

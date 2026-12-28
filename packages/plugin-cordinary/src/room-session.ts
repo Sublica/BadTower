@@ -28,7 +28,9 @@ export const CORDINARY_ROOM_TOKEN_DOMAIN = new TextEncoder().encode(
 const MAX_OUTSTANDING_OPS = 16;
 const CLOSE_MALFORMED = 1002;
 const CLOSE_POLICY = 1008;
+const CLOSE_MESSAGE_TOO_BIG = 1009;
 const CLOSE_REVOKED = 4001;
+const MAX_WS_MESSAGE_BYTES = 1_048_576;
 
 type RoomAttachment =
   | { state: "awaiting-hello"; roomIdHex: string }
@@ -74,6 +76,15 @@ export class CordinaryRoom {
     return ws.deserializeAttachment() as RoomAttachment;
   }
 
+  private tryAttachment(ws: WebSocket): RoomAttachment | null {
+    try {
+      return this.attachment(ws);
+    } catch {
+      this.close(ws, CLOSE_POLICY);
+      return null;
+    }
+  }
+
   private send(ws: WebSocket, frame: RoomStationFrame): void {
     try {
       ws.send(encodeRoomStationFrame(frame));
@@ -94,8 +105,8 @@ export class CordinaryRoom {
     const encoded = encodeRoomStationFrame(frame);
     for (const ws of this.deps.ctx.getWebSockets()) {
       if (ws === exclude) continue;
-      const att = this.attachment(ws);
-      if (att.state !== "ready") continue;
+      const att = this.tryAttachment(ws);
+      if (att === null || att.state !== "ready") continue;
       try {
         ws.send(encoded);
       } catch {
@@ -131,6 +142,10 @@ export class CordinaryRoom {
       this.close(ws, CLOSE_MALFORMED);
       return;
     }
+    if (message.byteLength > MAX_WS_MESSAGE_BYTES) {
+      this.close(ws, CLOSE_MESSAGE_TOO_BIG);
+      return;
+    }
     let frame: RoomClientFrame;
     try {
       frame = decodeRoomClientFrame(new Uint8Array(message));
@@ -138,8 +153,8 @@ export class CordinaryRoom {
       this.close(ws, error instanceof CborError ? CLOSE_MALFORMED : CLOSE_POLICY);
       return;
     }
-    const att = this.attachment(ws);
     try {
+      const att = this.attachment(ws);
       if (att.state === "awaiting-hello") {
         await this.onAwaitingHello(ws, att, frame);
       } else {

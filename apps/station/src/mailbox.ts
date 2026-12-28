@@ -123,7 +123,13 @@ export class Mailbox extends DurableObject<Env> {
   async submit(handle: Uint8Array, body: Uint8Array): Promise<SubmitResult> {
     return this.timed("submit", () => {
       const result = this.store.submit(handle, body);
-      if (result.outcome === "accepted") this.cordinary.notifyStored();
+      if (result.outcome === "accepted") {
+        try {
+          this.cordinary.notifyStored();
+        } catch {
+          // A notification failure must not report failure after a committed insert.
+        }
+      }
       return result;
     });
   }
@@ -134,7 +140,13 @@ export class Mailbox extends DurableObject<Env> {
   ): Promise<SubmitResult> {
     return this.timed("submit", () => {
       const result = this.store.submitBatch(items);
-      if (result.outcome === "accepted") this.cordinary.notifyStored();
+      if (result.outcome === "accepted") {
+        try {
+          this.cordinary.notifyStored();
+        } catch {
+          // A notification failure must not report failure after a committed insert.
+        }
+      }
       return result;
     });
   }

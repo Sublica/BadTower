@@ -31,6 +31,7 @@ export default defineConfig({
             "test/blind-room.test.ts",
             "test/composition.test.ts",
             "test/metrics.test.ts",
+            "test/security-hardening.test.ts",
           ],
         },
       },

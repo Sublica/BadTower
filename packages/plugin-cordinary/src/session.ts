@@ -37,9 +37,11 @@ const HELLO_CONTEXT = "cordinary-mailbox-hello-v1";
 const MAX_OUTSTANDING_SENDS = 16;
 const CLOSE_MALFORMED = 1002;
 const CLOSE_POLICY = 1008;
+const CLOSE_MESSAGE_TOO_BIG = 1009;
 const CLOSE_SUPERSEDED = 4000;
 const CLOSE_REVOKED = 4001;
 const CLOSE_SUBJECT_MISMATCH = 4003;
+const MAX_WS_MESSAGE_BYTES = 1_048_576;
 
 const OUTCOME_ACCEPTED = 0;
 const OUTCOME_REJECTED = 1;
@@ -117,6 +119,15 @@ export class CordinaryMailbox {
     return ws.deserializeAttachment() as Attachment;
   }
 
+  private tryAttachment(ws: WebSocket): Attachment | null {
+    try {
+      return this.attachment(ws);
+    } catch {
+      this.close(ws, CLOSE_POLICY);
+      return null;
+    }
+  }
+
   private send(ws: WebSocket, frame: StationFrame): void {
     try {
       ws.send(encodeStationFrame(frame));
@@ -160,8 +171,13 @@ export class CordinaryMailbox {
   /** A packet landed in the mailbox: fill every ready socket's window. */
   notifyStored(): void {
     for (const ws of this.deps.ctx.getWebSockets()) {
-      const attachment = this.attachment(ws);
-      if (attachment.state === "ready") this.fill(ws, attachment);
+      const attachment = this.tryAttachment(ws);
+      if (attachment === null || attachment.state !== "ready") continue;
+      try {
+        this.fill(ws, attachment);
+      } catch {
+        this.close(ws, 1011);
+      }
     }
   }
 
@@ -178,6 +194,10 @@ export class CordinaryMailbox {
       this.close(ws, CLOSE_MALFORMED);
       return;
     }
+    if (message.byteLength > MAX_WS_MESSAGE_BYTES) {
+      this.close(ws, CLOSE_MESSAGE_TOO_BIG);
+      return;
+    }
     let frame: ClientFrame;
     try {
       frame = decodeClientFrame(new Uint8Array(message));
@@ -185,8 +205,8 @@ export class CordinaryMailbox {
       this.close(ws, error instanceof CborError ? CLOSE_MALFORMED : CLOSE_POLICY);
       return;
     }
-    const attachment = this.attachment(ws);
     try {
+      const attachment = this.attachment(ws);
       if (attachment.state === "challenged") {
         await this.onChallenged(ws, attachment, frame);
       } else {
@@ -263,7 +283,7 @@ export class CordinaryMailbox {
     }
     ws.serializeAttachment({ state: "ready", inflight: [] } satisfies Attachment);
     for (const other of this.deps.ctx.getWebSockets()) {
-      if (other !== ws && this.attachment(other).state === "ready") {
+      if (other !== ws && this.tryAttachment(other)?.state === "ready") {
         this.close(other, CLOSE_SUPERSEDED);
       }
     }

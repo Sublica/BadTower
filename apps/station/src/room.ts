@@ -80,6 +80,7 @@ export class BlindRoom extends DurableObject<Env> {
       capacityBytes: () => resolvePlan(this.env).mailboxCapacityBytes,
       meter,
       binaryTokenDomain: CORDINARY_ROOM_TOKEN_DOMAIN,
+      enforceReplayWindow: true,
     });
     this.room = new CordinaryRoom({
       ctx,

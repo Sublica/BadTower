@@ -14,12 +14,16 @@
  * failure answers a bare status with the shared security headers.
  */
 import {
+  MAX_HTTP_BODY_BYTES,
   METRICS,
   REVOKE_BODY_BYTES,
+  SlidingBurstLimiter,
   StationCredentials,
   emptyNoStore,
   handleNativeRequest,
+  parseTrustedProxies,
   readBoundedBody,
+  resolveClientIp,
   resolvePlan,
   secureResponse,
   toHex,
@@ -33,18 +37,62 @@ export { BlindRoom } from "./room";
 
 const BIND_NOT_AFTER_HEADER = "x-badtower-bind-not-after";
 const ROOM_ROUTE = /^\/v1\/rooms\/([0-9a-f]{64})(?:\/(config|epochs|commits|snapshots|sync|revoke|blobs\/(cid:sha256:[0-9a-f]{64})))?$/;
-const MAX_ROOM_CONFIG_JSON_BYTES = 1_048_576;
-const MAX_ROOM_COMMIT_JSON_BYTES = 1_048_576;
-const MAX_ROOM_SNAPSHOT_JSON_BYTES = 3_145_728;
+const MAX_ROOM_CONFIG_JSON_BYTES = MAX_HTTP_BODY_BYTES;
+const MAX_ROOM_COMMIT_JSON_BYTES = MAX_HTTP_BODY_BYTES;
+const MAX_ROOM_SNAPSHOT_JSON_BYTES = MAX_HTTP_BODY_BYTES;
 
+const IP_BURST_LIMITER = new SlidingBurstLimiter({ maxRequests: 120, windowMs: 10_000 });
+const AUTH_FAIL_LIMITER = new SlidingBurstLimiter({ maxRequests: 20, windowMs: 60_000 });
+const TOKEN_BURST_LIMITER = new SlidingBurstLimiter({ maxRequests: 60, windowMs: 10_000 });
+
+let cachedStationKey: string | null = null;
+let cachedMetricsKey: string | undefined = undefined;
 let credentials: StationCredentials | null = null;
 
 function admission(env: Env): StationCredentials {
-  credentials ??= new StationCredentials(
-    env.BADTOWER_STATION_KEY,
-    env.BADTOWER_METRICS_KEY,
-  );
+  if (
+    credentials === null ||
+    cachedStationKey !== env.BADTOWER_STATION_KEY ||
+    cachedMetricsKey !== env.BADTOWER_METRICS_KEY
+  ) {
+    cachedStationKey = env.BADTOWER_STATION_KEY;
+    cachedMetricsKey = env.BADTOWER_METRICS_KEY;
+    credentials = new StationCredentials(
+      env.BADTOWER_STATION_KEY,
+      env.BADTOWER_METRICS_KEY,
+    );
+  }
   return credentials;
+}
+
+function rateLimited(retryAfterSeconds: number): Response {
+  return secureResponse(null, {
+    status: 429,
+    headers: { "Retry-After": String(retryAfterSeconds) },
+  });
+}
+
+function authFailure(clientIp: string): Response {
+  const limited = AUTH_FAIL_LIMITER.consume("auth-fail", clientIp);
+  if (!limited.allowed) return rateLimited(limited.retryAfterSeconds);
+  return emptyNoStore(401);
+}
+
+function checkTokenBurst(authHeader: string | null): Response | null {
+  if (authHeader === null || authHeader.length === 0) return null;
+  const check = TOKEN_BURST_LIMITER.consume("token", authHeader);
+  return check.allowed ? null : rateLimited(check.retryAfterSeconds);
+}
+
+function clientIpFor(request: Request, env: Env): string {
+  const extra = env as Partial<{
+    BADTOWER_TRUSTED_PROXIES: string;
+    BADTOWER_TRUST_CF_CONNECTING_IP: string;
+  }>;
+  const peerIp = request.headers.get("X-BadTower-Peer-IP") ?? undefined;
+  const trustedProxies = parseTrustedProxies(extra.BADTOWER_TRUSTED_PROXIES);
+  const trustCfHeader = extra.BADTOWER_TRUST_CF_CONNECTING_IP === "true";
+  return resolveClientIp(request, { peerIp, trustedProxies, trustCfHeader });
 }
 
 function upgradeRequest(request: Request, notAfter: number): Request {
@@ -54,12 +102,18 @@ function upgradeRequest(request: Request, notAfter: number): Request {
   return new Request(request.url, { method: request.method, headers });
 }
 
-async function readJsonText(request: Request, maxBytes: number): Promise<string | null> {
+type JsonReadResult =
+  | { readonly kind: "ok"; readonly text: string }
+  | { readonly kind: "too-large" }
+  | { readonly kind: "bad-request" };
+
+async function readJsonText(request: Request, maxBytes: number): Promise<JsonReadResult> {
   const contentType = request.headers.get("Content-Type") ?? "";
-  if (!contentType.startsWith("application/json")) return null;
-  const read = await readBoundedBody(request, maxBytes + 1);
-  if (read.kind !== "ok" || read.bytes.length > maxBytes) return null;
-  return new TextDecoder().decode(read.bytes);
+  if (!contentType.startsWith("application/json")) return { kind: "bad-request" };
+  const read = await readBoundedBody(request, maxBytes);
+  if (read.kind === "too-large") return { kind: "too-large" };
+  if (read.kind !== "ok") return { kind: "bad-request" };
+  return { kind: "ok", text: new TextDecoder().decode(read.bytes) };
 }
 
 function rawJsonResponse(bodyJson: string, status = 200): Response {
@@ -122,12 +176,22 @@ export default {
     if (url.protocol !== "https:" && allowPlaintext !== "true") {
       return emptyNoStore(403);
     }
+    const clientIp = clientIpFor(request, env);
+    const ipLimit = IP_BURST_LIMITER.consume("ip", clientIp);
+    if (!ipLimit.allowed) {
+      return rateLimited(ipLimit.retryAfterSeconds);
+    }
     if (request.method === "GET" && url.pathname === "/healthz") {
       return secureResponse("ok\n", { headers: { "Content-Type": "text/plain" } });
     }
+    const authHeader = request.headers.get("Authorization");
+    const tokenLimitResp = checkTokenBurst(authHeader);
+    if (tokenLimitResp !== null) {
+      return tokenLimitResp;
+    }
     if (request.method === "GET" && url.pathname === "/v1/metrics") {
-      if (!admission(env).verifyMetrics(request.headers.get("Authorization"))) {
-        return emptyNoStore(401);
+      if (!admission(env).verifyMetrics(authHeader)) {
+        return authFailure(clientIp);
       }
       return secureResponse(METRICS.export(plan), {
         headers: { "Content-Type": "text/plain; version=0.0.4" },
@@ -135,10 +199,8 @@ export default {
     }
     if (request.method === "GET" && url.pathname === "/v1/mailbox") {
       if (!isMailboxUpgrade(request)) return emptyNoStore(400);
-      const seen = await admission(env).verifyBearer(
-        request.headers.get("Authorization"),
-      );
-      if (seen.kind === "bad") return emptyNoStore(401);
+      const seen = await admission(env).verifyBearer(authHeader);
+      if (seen.kind === "bad") return authFailure(clientIp);
       const stub = env.MAILBOX.getByName(toHex(seen.mailboxId));
       const res = await stub.fetch(upgradeRequest(request, seen.notAfter));
       return res.status === 101 ? res : emptyNoStore(res.status);
@@ -148,11 +210,10 @@ export default {
       const roomIdHex = roomMatch[1]!;
       const action = roomMatch[2];
       const blobCid = roomMatch[3];
-      const authHeader = request.headers.get("Authorization");
       if (action === "revoke" && request.method === "POST") {
         // Strictly admin key only — metrics key MUST NEVER authorize revoke (A-P0-01).
         if (!admission(env).verifyAdmin(authHeader)) {
-          return emptyNoStore(401);
+          return authFailure(clientIp);
         }
         await env.BLIND_ROOM.getByName(roomIdHex).revoke();
         return emptyNoStore(204);
@@ -160,7 +221,7 @@ export default {
       if (action === undefined && request.method === "GET") {
         if (!isRoomUpgrade(request)) return emptyNoStore(400);
         const seen = await admission(env).verifyBearer(authHeader, { enforceExpiry: true });
-        if (seen.kind === "bad") return emptyNoStore(401);
+        if (seen.kind === "bad") return authFailure(clientIp);
         const res = await env.BLIND_ROOM.getByName(roomIdHex).fetch(request);
         return res.status === 101 ? res : emptyNoStore(res.status);
       }
@@ -170,31 +231,35 @@ export default {
         const seen = isAdmin
           ? null
           : await admission(env).verifyBearer(authHeader, { enforceExpiry: true });
-        if (!isAdmin && seen?.kind === "bad") return emptyNoStore(401);
-        const bodyJson = await readJsonText(request, MAX_ROOM_CONFIG_JSON_BYTES);
-        if (bodyJson === null) return emptyNoStore(400);
+        if (!isAdmin && seen?.kind === "bad") return authFailure(clientIp);
+        const body = await readJsonText(request, MAX_ROOM_CONFIG_JSON_BYTES);
+        if (body.kind === "too-large") return emptyNoStore(413);
+        if (body.kind !== "ok") return emptyNoStore(400);
         const callerMailboxHex = seen?.kind === "ok" ? toHex(seen.mailboxId) : undefined;
-        const result = await stub.configureRoomJson(bodyJson, callerMailboxHex, isAdmin);
+        const result = await stub.configureRoomJson(body.text, callerMailboxHex, isAdmin);
         return rawJsonResponse(result.bodyJson, result.status);
       }
       const seen = await admission(env).verifyBearer(authHeader, { enforceExpiry: true });
-      if (seen.kind === "bad") return emptyNoStore(401);
+      if (seen.kind === "bad") return authFailure(clientIp);
       if (action === "epochs" && request.method === "POST") {
-        const bodyJson = await readJsonText(request, MAX_ROOM_CONFIG_JSON_BYTES);
-        if (bodyJson === null) return emptyNoStore(400);
-        const result = await stub.advanceEpochJson(bodyJson);
+        const body = await readJsonText(request, MAX_ROOM_CONFIG_JSON_BYTES);
+        if (body.kind === "too-large") return emptyNoStore(413);
+        if (body.kind !== "ok") return emptyNoStore(400);
+        const result = await stub.advanceEpochJson(body.text);
         return rawJsonResponse(result.bodyJson, result.status);
       }
       if (action === "commits" && request.method === "POST") {
-        const bodyJson = await readJsonText(request, MAX_ROOM_COMMIT_JSON_BYTES);
-        if (bodyJson === null) return emptyNoStore(400);
-        const result = await stub.appendPactiumCommitJson(bodyJson);
+        const body = await readJsonText(request, MAX_ROOM_COMMIT_JSON_BYTES);
+        if (body.kind === "too-large") return emptyNoStore(413);
+        if (body.kind !== "ok") return emptyNoStore(400);
+        const result = await stub.appendPactiumCommitJson(body.text);
         return rawJsonResponse(result.bodyJson, result.status);
       }
       if (action === "snapshots" && request.method === "POST") {
-        const bodyJson = await readJsonText(request, MAX_ROOM_SNAPSHOT_JSON_BYTES);
-        if (bodyJson === null) return emptyNoStore(400);
-        const result = await stub.commitPactiumSnapshotJson(bodyJson);
+        const body = await readJsonText(request, MAX_ROOM_SNAPSHOT_JSON_BYTES);
+        if (body.kind === "too-large") return emptyNoStore(413);
+        if (body.kind !== "ok") return emptyNoStore(400);
+        const result = await stub.commitPactiumSnapshotJson(body.text);
         return rawJsonResponse(result.bodyJson, result.status);
       }
       if (action === "sync" && request.method === "GET") {
@@ -215,18 +280,19 @@ export default {
       if (request.headers.get("Content-Type") !== "application/octet-stream") {
         return emptyNoStore(400);
       }
-      const body = await readBoundedBody(request, REVOKE_BODY_BYTES + 1);
-      if (body.kind !== "ok") return emptyNoStore(401);
+      const body = await readBoundedBody(request, MAX_HTTP_BODY_BYTES);
+      if (body.kind === "too-large") return emptyNoStore(413);
+      if (body.kind !== "ok" || body.bytes.length !== REVOKE_BODY_BYTES) {
+        return authFailure(clientIp);
+      }
       const mailboxId = await admission(env).verifyRevocation(body.bytes);
-      if (mailboxId === null) return emptyNoStore(401);
+      if (mailboxId === null) return authFailure(clientIp);
       await env.MAILBOX.getByName(toHex(mailboxId)).revoke();
       return emptyNoStore(204);
     }
     if (url.pathname.startsWith("/v1/native/")) {
-      const seen = await admission(env).verifyBearer(
-        request.headers.get("Authorization"),
-      );
-      if (seen.kind === "bad") return emptyNoStore(401);
+      const seen = await admission(env).verifyBearer(authHeader);
+      if (seen.kind === "bad") return authFailure(clientIp);
       const res = await handleNativeRequest(request, seen, (mailboxId) =>
         env.MAILBOX.getByName(toHex(mailboxId)));
       return res ?? emptyNoStore(404);

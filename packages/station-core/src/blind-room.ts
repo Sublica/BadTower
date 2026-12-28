@@ -301,6 +301,12 @@ export interface BlindRoomStoreOptions {
   readonly meter?: StoreMeter;
   /** Protocol-supplied binary blind-token domain prefix (keeps station-core protocol-neutral). */
   readonly binaryTokenDomain?: Uint8Array;
+  /** Enforce anti-replay timestamp skew window when signed envelopes carry issuedAt/createdAt. */
+  readonly enforceReplayWindow?: boolean;
+  /** Allowed clock skew in ms (default 300_000 ms = 5 minutes). */
+  readonly maxClockSkewMs?: number;
+  /** Injectable clock for deterministic replay-window tests. */
+  readonly nowMs?: () => number;
 }
 
 function u64be(value: number): Uint8Array {
@@ -538,6 +544,8 @@ const FORBIDDEN_PUBLIC_ENVELOPE_KEY_FIELDS = new Set([
   "writeTokenKeyHex",
   "writeTokenKey",
   "nextWriteTokenKey",
+  "epochAuthKeyHex",
+  "nextEpochAuthKeyHex",
 ]);
 
 const ALLOWED_SIGNATURE_ENTRY_KEYS = new Set([
@@ -726,6 +734,187 @@ function attestedAnchorsFromChain(
   return [...out].sort();
 }
 
+const STRICT_RFC3339_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|([+-])(\d{2}):(\d{2}))$/u;
+const DEFAULT_MAX_ENVELOPE_SKEW_MS = 300_000;
+const MAX_SEEN_ENVELOPE_NONCES = 1_024;
+const REPLAY_NONCES_KEY = "replay-nonces";
+
+function parseStrictRfc3339Nanos(raw: unknown): bigint | null {
+  if (typeof raw !== "string") return null;
+  const m = STRICT_RFC3339_RE.exec(raw);
+  if (m === null) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  const fracRaw = m[7] ?? "";
+  if (fracRaw.length > 9) return null;
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return null;
+  }
+  const utcMs = Date.UTC(year, month - 1, day, hour, minute, second);
+  const check = new Date(utcMs);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  let offsetMs = 0;
+  if (m[8] !== "Z") {
+    const sign = m[9] === "-" ? -1 : 1;
+    const offH = Number(m[10]);
+    const offM = Number(m[11]);
+    if (offH > 23 || offM > 59) return null;
+    offsetMs = sign * (offH * 60 + offM) * 60_000;
+  }
+  const nanosPart = BigInt(fracRaw.padEnd(9, "0"));
+  return BigInt(utcMs - offsetMs) * 1_000_000n + nanosPart;
+}
+
+function checkSignerWindow(
+  signer: EligibleSigner,
+  at: string | undefined,
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  const atNanos = at === undefined ? null : parseStrictRfc3339Nanos(at);
+  if (at !== undefined && atNanos === null) {
+    return { ok: false, reason: "envelope signing timestamp is not a valid RFC3339 timestamp" };
+  }
+  if (signer.revokedAt !== undefined) {
+    const revokedNanos = parseStrictRfc3339Nanos(signer.revokedAt);
+    if (revokedNanos === null || atNanos === null || atNanos >= revokedNanos) {
+      return { ok: false, reason: `signer ${signer.keyId} is revoked (revokedAt=${signer.revokedAt})` };
+    }
+  }
+  if (signer.validFrom !== undefined) {
+    const validFromNanos = parseStrictRfc3339Nanos(signer.validFrom);
+    if (validFromNanos === null || atNanos === null || atNanos < validFromNanos) {
+      return { ok: false, reason: `signer ${signer.keyId} is not valid before ${signer.validFrom}` };
+    }
+  }
+  if (signer.validTo !== undefined) {
+    const validToNanos = parseStrictRfc3339Nanos(signer.validTo);
+    if (validToNanos === null || atNanos === null || atNanos > validToNanos) {
+      return { ok: false, reason: `signer ${signer.keyId} expired at ${signer.validTo}` };
+    }
+  }
+  return { ok: true };
+}
+
+function stripSignerWindows(signer: EligibleSigner): EligibleSigner {
+  const copy: {
+    keyId: string;
+    alg: EligibleSigner["alg"];
+    pubkey: string;
+    roles?: readonly string[];
+  } = {
+    keyId: signer.keyId,
+    alg: signer.alg,
+    pubkey: signer.pubkey,
+  };
+  if (signer.roles !== undefined) copy.roles = signer.roles;
+  return copy;
+}
+
+/**
+ * Validates snapshot quorum signer validity/revocation windows chronologically
+ * using strict RFC3339 nanosecond comparison while retaining full configured
+ * signer membership (`08a3741`) so `requireAllEntriesPinned=false` semantics stay intact.
+ */
+export function prepareChronologicalSnapshotPolicy(
+  proof: SnapshotProof,
+  policy: ProofPolicyConfig,
+  now?: string,
+):
+  | { readonly ok: true; readonly policy: ProofPolicyConfig }
+  | { readonly ok: false; readonly failure: PactiumVerificationFailure } {
+  if (!policy.snapshotPolicy.requireQuorumSignature) {
+    return { ok: true, policy };
+  }
+  const hasWindow = policy.quorumPolicy.eligibleSigners.some(
+    (s) => s.revokedAt !== undefined || s.validFrom !== undefined || s.validTo !== undefined,
+  );
+  if (!hasWindow) {
+    return { ok: true, policy };
+  }
+  const at = now ?? proof.checkpoint.createdAt;
+  if (parseStrictRfc3339Nanos(at) === null) {
+    return {
+      ok: false,
+      failure: {
+        protocol: "pactium.v1",
+        layer: "snapshot",
+        code: "invalid_timestamp",
+        severity: "error",
+        message: "snapshot checkpoint createdAt/now is not a valid RFC3339 timestamp",
+      },
+    };
+  }
+  const eligibleByKeyId = new Map<string, EligibleSigner>();
+  for (const signer of policy.quorumPolicy.eligibleSigners) {
+    eligibleByKeyId.set(signer.keyId, signer);
+  }
+  for (const entry of proof.checkpoint.signatures) {
+    const signer = eligibleByKeyId.get(entry.keyId);
+    if (signer === undefined) continue;
+    const win = checkSignerWindow(signer, at);
+    if (!win.ok) {
+      const code = win.reason.includes("revoked")
+        ? "signer_revoked"
+        : win.reason.includes("not valid before")
+          ? "signer_not_yet_valid"
+          : "signer_expired";
+      return {
+        ok: false,
+        failure: {
+          protocol: "pactium.v1",
+          layer: "snapshot",
+          code,
+          severity: "error",
+          message: win.reason,
+        },
+      };
+    }
+  }
+  return {
+    ok: true,
+    policy: {
+      ...policy,
+      quorumPolicy: {
+        ...policy.quorumPolicy,
+        eligibleSigners: policy.quorumPolicy.eligibleSigners.map(stripSignerWindows),
+      },
+    },
+  };
+}
+
+function validateReplayTimestamp(
+  core: Readonly<Record<string, unknown>>,
+  enforceWindow: boolean,
+  nowMs: number,
+  maxClockSkewMs: number,
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  const rawTs = core.issuedAt ?? core.createdAt;
+  if (rawTs === undefined) return { ok: true };
+  const tsNanos = parseStrictRfc3339Nanos(rawTs);
+  if (tsNanos === null) {
+    return { ok: false, reason: "envelope timestamp is not a valid strict RFC3339 timestamp" };
+  }
+  if (enforceWindow) {
+    const nowNanos = BigInt(nowMs) * 1_000_000n;
+    const skewNanos = BigInt(maxClockSkewMs) * 1_000_000n;
+    const diff = tsNanos >= nowNanos ? tsNanos - nowNanos : nowNanos - tsNanos;
+    if (diff > skewNanos) {
+      return { ok: false, reason: "envelope timestamp outside anti-replay skew window" };
+    }
+  }
+  return { ok: true };
+}
+
 function verifyWrappedOrFlatEnvelope(
   rawJson: Uint8Array,
   quorumPolicy: QuorumPolicyConfig | null,
@@ -885,6 +1074,9 @@ export class BlindRoomStore {
   private readonly databaseBytesFn?: () => number;
   private readonly meter?: StoreMeter;
   private readonly binaryTokenDomain: Uint8Array;
+  private readonly enforceReplayWindow: boolean;
+  private readonly maxClockSkewMs: number;
+  private readonly nowMsFn: () => number;
   private pactiumInstance: PactiumCore | null = null;
   private pactiumPolicyId: string | null = null;
 
@@ -894,6 +1086,42 @@ export class BlindRoomStore {
     this.databaseBytesFn = options.databaseBytes;
     this.meter = options.meter;
     this.binaryTokenDomain = options.binaryTokenDomain ?? utf8Encode("PACTIUM-V1/EPOCH/BLIND-TOKEN\0");
+    this.enforceReplayWindow = options.enforceReplayWindow ?? false;
+    this.maxClockSkewMs = options.maxClockSkewMs ?? DEFAULT_MAX_ENVELOPE_SKEW_MS;
+    this.nowMsFn = options.nowMs ?? (() => Date.now());
+  }
+
+  private async checkAndRecordReplayNonce(
+    domain: string,
+    core: Readonly<Record<string, unknown>>,
+    enforceWindowOverride?: boolean,
+  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+    const tsCheck = validateReplayTimestamp(
+      core,
+      enforceWindowOverride ?? this.enforceReplayWindow,
+      this.nowMsFn(),
+      this.maxClockSkewMs,
+    );
+    if (!tsCheck.ok) return tsCheck;
+    const rawNonce = core.nonce;
+    if (rawNonce === undefined) return { ok: true };
+    if (typeof rawNonce !== "string" || rawNonce.length === 0 || rawNonce.length > 128) {
+      return { ok: false, reason: "envelope nonce must be a non-empty string <= 128 chars" };
+    }
+    const digest = bytesToHex(sha256Bytes(utf8Encode(`${domain}\0${rawNonce}`)));
+    const existingRaw = await this.storage.getProtocolObject(SCOPE, REPLAY_NONCES_KEY, null);
+    const seen = Array.isArray(existingRaw)
+      ? existingRaw.filter((entry): entry is string => typeof entry === "string")
+      : [];
+    if (seen.includes(digest)) {
+      return { ok: false, reason: "replayed envelope nonce" };
+    }
+    seen.push(digest);
+    while (seen.length > MAX_SEEN_ENVELOPE_NONCES) {
+      seen.shift();
+    }
+    await this.storage.putProtocolObject(SCOPE, REPLAY_NONCES_KEY, seen);
+    return { ok: true };
   }
 
   private async ensureStorage(): Promise<void> {
@@ -1425,13 +1653,22 @@ export class BlindRoomStore {
       return { ok: false, failure: "epoch-mismatch", reason: "nextEpoch disagrees with signed envelope" };
     }
     // P0-01: Public epoch-transition envelopes MUST commit `nextWriteTokenKeyHash`
-    // (sha256:<64-hex>), NEVER raw `nextWriteTokenKeyHex` / `writeTokenKeyHex`!
-    if ("nextWriteTokenKeyHex" in core || "writeTokenKeyHex" in core) {
+    // (sha256:<64-hex>), NEVER raw `nextWriteTokenKeyHex` / `writeTokenKeyHex` / `epochAuthKeyHex`!
+    if (
+      "nextWriteTokenKeyHex" in core ||
+      "writeTokenKeyHex" in core ||
+      "nextEpochAuthKeyHex" in core ||
+      "epochAuthKeyHex" in core
+    ) {
       return {
         ok: false,
         failure: "invalid-proof",
-        reason: "epoch transition envelope must commit nextWriteTokenKeyHash, never raw key hex",
+        reason: "epoch transition envelope must never carry raw write-token or epoch auth keys",
       };
+    }
+    const replayCheck = await this.checkAndRecordReplayNonce(verified.domain, core);
+    if (!replayCheck.ok) {
+      return { ok: false, failure: "invalid-proof", reason: replayCheck.reason };
     }
     const rawHash = typeof core.nextWriteTokenKeyHash === "string" ? core.nextWriteTokenKeyHash : null;
     const hashMatch = rawHash !== null ? SHA256_PREF_RE.exec(rawHash) : null;
@@ -1758,13 +1995,19 @@ export class BlindRoomStore {
         }
         if (
           "nextWriteTokenKeyHex" in core ||
-          "writeTokenKeyHex" in core
+          "writeTokenKeyHex" in core ||
+          "nextEpochAuthKeyHex" in core ||
+          "epochAuthKeyHex" in core
         ) {
           return {
             ok: false,
             failure: "invalid-proof",
-            reason: "epoch transition envelope must commit nextWriteTokenKeyHash, never raw key hex",
+            reason: "epoch transition envelope must never carry raw write-token or epoch auth keys",
           };
+        }
+        const replayCheck = await this.checkAndRecordReplayNonce(verified.domain, core);
+        if (!replayCheck.ok) {
+          return { ok: false, failure: "invalid-proof", reason: replayCheck.reason };
         }
         if (core.nextWriteTokenKeyHash !== undefined) {
           return {
@@ -2079,10 +2322,25 @@ export class BlindRoomStore {
         return { ok: false, failure: "invalid-proof", reason: "full pactium snapshot-proof requires deltas array before pruning" };
       }
       const policy = meta.policy ?? defaultPolicy(meta.roomIdHex);
-      const preVerify = verifySnapshotProof(rec as unknown as SnapshotProof, policy, {
-        expectedPrevStateRoot: `sha256:${meta.stateRootHex}`,
-        deltas: rec.deltas as readonly SnapshotDeltaEntry[],
-      });
+      const windowPrepared = prepareChronologicalSnapshotPolicy(
+        rec as unknown as SnapshotProof,
+        policy,
+      );
+      if (!windowPrepared.ok) {
+        return {
+          ok: false,
+          failure: "invalid-proof",
+          reason: windowPrepared.failure.code,
+        };
+      }
+      const preVerify = verifySnapshotProof(
+        rec as unknown as SnapshotProof,
+        windowPrepared.policy,
+        {
+          expectedPrevStateRoot: `sha256:${meta.stateRootHex}`,
+          deltas: rec.deltas as readonly SnapshotDeltaEntry[],
+        },
+      );
       if (!preVerify.ok) {
         return {
           ok: false,
@@ -2879,8 +3137,21 @@ export class BlindRoomStore {
       };
     }
     const pactium = this.pactiumFor(meta);
+    const activePolicy = meta.policy ?? defaultPolicy(meta.roomIdHex);
+    const windowPrepared = prepareChronologicalSnapshotPolicy(
+      input.proof,
+      activePolicy,
+      input.now,
+    );
+    if (!windowPrepared.ok) {
+      return {
+        ok: false,
+        prunedCommitHashes: [],
+        failures: [windowPrepared.failure],
+      };
+    }
     const prevSnapshot = await pactium.getLatestSnapshot(meta.roomIdHex);
-    const shouldPrune = meta.policy?.snapshotPolicy.pruneIntermediateDeltas ?? true;
+    const shouldPrune = activePolicy.snapshotPolicy.pruneIntermediateDeltas;
     if (!shouldPrune && !this.checkCapacity(meta, input.snapshotCiphertext.byteLength)) {
       return {
         ok: false,
@@ -2899,11 +3170,32 @@ export class BlindRoomStore {
     const bytesByHash = new Map<string, number>();
     for (const c of commitsBefore) bytesByHash.set(c.commitHash, c.payloadBytes);
 
+    // Pre-verify snapshot proof with chronologically-validated signer windows
+    // (retaining full configured signer membership per 08a3741) BEFORE writing blob.
+    const precheckPactium = createPactium({
+      storage: this.storage,
+      policy: windowPrepared.policy,
+    });
+    const preVerify = verifySnapshotProof(input.proof, windowPrepared.policy, {
+      ...(input.deltas !== undefined ? { deltas: input.deltas } : {}),
+      ...(input.expectedPrevStateRoot !== undefined
+        ? { expectedPrevStateRoot: input.expectedPrevStateRoot }
+        : {}),
+      ...(input.now !== undefined ? { now: input.now } : {}),
+    });
+    if (!preVerify.ok) {
+      return {
+        ok: false,
+        prunedCommitHashes: [],
+        failures: preVerify.failures,
+      };
+    }
+
     // Persist snapshot ciphertext blob BEFORE committing Pactium snapshot state (Astra A-P0-07).
     const snapBlock = await this.storage.putBlock(input.snapshotCiphertext, {
       kind: "blind-room-pactium-snapshot",
     });
-    const res = await pactium.commitSnapshot({
+    const res = await precheckPactium.commitSnapshot({
       proof: input.proof,
       ...(input.deltas !== undefined ? { deltas: input.deltas } : {}),
       ...(input.expectedPrevStateRoot !== undefined
@@ -3246,6 +3538,9 @@ export function createDurableObjectBlindRoomStore(
     meter?: StoreMeter;
     binaryTokenDomain?: Uint8Array;
     tablePrefix?: string;
+    enforceReplayWindow?: boolean;
+    maxClockSkewMs?: number;
+    nowMs?: () => number;
   },
 ): BlindRoomStore {
   const storage = createDurableObjectSqliteStoragePort(
@@ -3262,6 +3557,13 @@ export function createDurableObjectBlindRoomStore(
     ...(options.binaryTokenDomain !== undefined
       ? { binaryTokenDomain: options.binaryTokenDomain }
       : {}),
+    ...(options.enforceReplayWindow !== undefined
+      ? { enforceReplayWindow: options.enforceReplayWindow }
+      : {}),
+    ...(options.maxClockSkewMs !== undefined
+      ? { maxClockSkewMs: options.maxClockSkewMs }
+      : {}),
+    ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
   });
 }
 
