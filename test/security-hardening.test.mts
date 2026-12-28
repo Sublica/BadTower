@@ -304,12 +304,18 @@ describe("BadTower core security hardening & convergence regressions", () => {
     }
   });
 
-  it("enforces bounded-memory eviction and trusted-proxy-only CF-Connecting-IP resolution", () => {
+  it("enforces bounded-memory overflow bucketing and trusted-proxy-only CF-Connecting-IP resolution", () => {
     const limiter = new SlidingBurstLimiter({ maxRequests: 2, windowMs: 10_000, maxKeys: 16 });
+    let overflowBlocked = 0;
     for (let i = 0; i < 40; i += 1) {
-      expect(limiter.consume("ip", `203.0.113.${i}`, 1_000).allowed).toBe(true);
+      const res = limiter.consume("ip", `203.0.113.${i}`, 1_000);
+      if (!res.allowed) overflowBlocked += 1;
     }
     expect(limiter.size()).toBeLessThanOrEqual(16);
+    expect(overflowBlocked).toBeGreaterThan(0);
+    // An already-tracked blocked key cannot be evicted by spraying fresh keys.
+    expect(limiter.consume("ip", "203.0.113.0", 1_000).allowed).toBe(true);
+    expect(limiter.consume("ip", "203.0.113.0", 1_000).allowed).toBe(false);
 
     const spoofReq = new Request("https://station.test/healthz", {
       headers: { "CF-Connecting-IP": "198.51.100.9" },

@@ -107,20 +107,21 @@ export class SlidingBurstLimiter {
     return firstValid === 0 ? existing : existing.slice(firstValid);
   }
 
-  private setBucket(key: string, timestamps: number[]): void {
-    if (this.buckets.has(key)) {
-      this.buckets.delete(key);
-    } else if (this.buckets.size >= this.maxKeys) {
-      const oldestKey = this.buckets.keys().next().value;
-      if (oldestKey !== undefined) {
-        this.buckets.delete(oldestKey);
-      }
+  private resolveBucketKey(key: string): string {
+    if (this.buckets.has(key) || this.buckets.size < this.maxKeys - 1) {
+      return key;
     }
+    // Route excess unique keys into a shared overflow bucket so an attacker
+    // spraying fresh keys cannot evict already-blocked buckets.
+    return "__overflow__";
+  }
+
+  private setBucket(key: string, timestamps: number[]): void {
     this.buckets.set(key, timestamps);
   }
 
   check(scope: string, subject: string, nowMs = Date.now()): RateLimitResult {
-    const key = hashBucketKey(scope, subject);
+    const key = this.resolveBucketKey(hashBucketKey(scope, subject));
     const active = this.prune(key, nowMs);
     if (active.length >= this.maxRequests) {
       const oldest = active[0] ?? nowMs;
@@ -134,7 +135,7 @@ export class SlidingBurstLimiter {
   }
 
   consume(scope: string, subject: string, nowMs = Date.now()): RateLimitResult {
-    const key = hashBucketKey(scope, subject);
+    const key = this.resolveBucketKey(hashBucketKey(scope, subject));
     const active = this.prune(key, nowMs);
     if (active.length >= this.maxRequests) {
       const oldest = active[0] ?? nowMs;

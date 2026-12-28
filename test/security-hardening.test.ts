@@ -80,7 +80,6 @@ describe("BadTower Worker security hardening (#2 authz_defaults & #3 secret_hand
       headers: {
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
-        "X-BadTower-Peer-IP": "198.51.100.20",
       },
       body: stream,
       // @ts-expect-error -- workerd Request supports duplex stream bodies at runtime.
@@ -100,7 +99,6 @@ describe("BadTower Worker security hardening (#2 authz_defaults & #3 secret_hand
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
         "Content-Length": String(MAX_HTTP_BODY_BYTES + 1),
-        "X-BadTower-Peer-IP": "198.51.100.21",
       },
       body: "{}",
     });
@@ -120,7 +118,6 @@ describe("BadTower Worker security hardening (#2 authz_defaults & #3 secret_hand
       new Request("https://station.test/v1/metrics", {
         headers: {
           Authorization: `Bearer ${env.BADTOWER_METRICS_KEY}`,
-          "X-BadTower-Peer-IP": "198.51.100.30",
         },
       }),
       rotatedEnv,
@@ -134,7 +131,6 @@ describe("BadTower Worker security hardening (#2 authz_defaults & #3 secret_hand
       new Request("https://station.test/v1/metrics", {
         headers: {
           Authorization: `Bearer ${rotatedMetrics}`,
-          "X-BadTower-Peer-IP": "198.51.100.30",
         },
       }),
       rotatedEnv,
@@ -145,15 +141,38 @@ describe("BadTower Worker security hardening (#2 authz_defaults & #3 secret_hand
     expect(metricsBody.includes(rotatedMetrics)).toBe(false);
   });
 
-  it("enforces per-IP auth-failure rate limit and ignores spoofed CF-Connecting-IP from direct peers", async () => {
+  it("enforces per-token burst rate limit across distinct trusted edge IPs", async () => {
+    const sharedToken = mintBearer();
+    const cfEdgeEnv = { ...env, BADTOWER_TRUST_CF_CONNECTING_IP: "true" };
+    let saw429 = false;
+    for (let i = 0; i < 70; i += 1) {
+      const res = await worker.fetch(
+        new Request("https://station.test/v1/native/version", {
+          headers: {
+            Authorization: `Bearer ${sharedToken}`,
+            "CF-Connecting-IP": `198.51.100.${100 + i}`,
+          },
+        }),
+        cfEdgeEnv,
+      );
+      if (res.status === 429) {
+        saw429 = true;
+        expect(res.headers.get("Retry-After")).toBeTruthy();
+        break;
+      }
+    }
+    expect(saw429).toBe(true);
+  });
+
+  it("ignores spoofed X-BadTower-Peer-IP and CF-Connecting-IP headers on auth-failure rate limiting", async () => {
     let saw429 = false;
     for (let i = 0; i < 25; i += 1) {
       const res = await worker.fetch(
         new Request("https://station.test/v1/metrics", {
           headers: {
             Authorization: `Bearer invalid-token-${i}`,
-            "X-BadTower-Peer-IP": "203.0.113.77",
-            // Spoofing a new CF-Connecting-IP every request MUST NOT bypass per-IP limiting.
+            // Untrusted client attempting to spoof loopback/distinct peer IPs + CF header.
+            "X-BadTower-Peer-IP": i % 2 === 0 ? "127.0.0.1" : `203.0.113.${i + 1}`,
             "CF-Connecting-IP": `198.51.100.${i + 1}`,
           },
         }),
@@ -165,28 +184,6 @@ describe("BadTower Worker security hardening (#2 authz_defaults & #3 secret_hand
         break;
       }
       expect(res.status).toBe(401);
-    }
-    expect(saw429).toBe(true);
-  });
-
-  it("enforces per-token burst rate limit across distinct IPs", async () => {
-    const sharedToken = mintBearer();
-    let saw429 = false;
-    for (let i = 0; i < 70; i += 1) {
-      const res = await worker.fetch(
-        new Request("https://station.test/v1/native/version", {
-          headers: {
-            Authorization: `Bearer ${sharedToken}`,
-            "X-BadTower-Peer-IP": `198.51.100.${100 + i}`,
-          },
-        }),
-        env,
-      );
-      if (res.status === 429) {
-        saw429 = true;
-        expect(res.headers.get("Retry-After")).toBeTruthy();
-        break;
-      }
     }
     expect(saw429).toBe(true);
   });

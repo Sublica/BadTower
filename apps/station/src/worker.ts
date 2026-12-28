@@ -84,15 +84,18 @@ function checkTokenBurst(authHeader: string | null): Response | null {
   return check.allowed ? null : rateLimited(check.retryAfterSeconds);
 }
 
-function clientIpFor(request: Request, env: Env): string {
+function clientIpFor(request: Request, env: Env, runtimePeerIp?: string): string {
   const extra = env as Partial<{
     BADTOWER_TRUSTED_PROXIES: string;
     BADTOWER_TRUST_CF_CONNECTING_IP: string;
   }>;
-  const peerIp = request.headers.get("X-BadTower-Peer-IP") ?? undefined;
   const trustedProxies = parseTrustedProxies(extra.BADTOWER_TRUSTED_PROXIES);
   const trustCfHeader = extra.BADTOWER_TRUST_CF_CONNECTING_IP === "true";
-  return resolveClientIp(request, { peerIp, trustedProxies, trustCfHeader });
+  return resolveClientIp(request, {
+    ...(runtimePeerIp !== undefined ? { peerIp: runtimePeerIp } : {}),
+    trustedProxies,
+    trustCfHeader,
+  });
 }
 
 function upgradeRequest(request: Request, notAfter: number): Request {
