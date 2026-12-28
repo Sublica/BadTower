@@ -62,6 +62,10 @@ export {
   computeBinaryNextStateRoot,
   createDurableObjectBlindRoomStore,
   prepareChronologicalSnapshotPolicy,
+  normalizeQuorumPolicyFromEnvelope,
+  validSnapshotProof,
+  validSnapshotDeltas,
+  validBlindCommit,
 } from "./blind-room";
 export type {
   BinaryAppendOutcome,

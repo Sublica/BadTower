@@ -32,6 +32,37 @@ const CLOSE_MESSAGE_TOO_BIG = 1009;
 const CLOSE_REVOKED = 4001;
 const MAX_WS_MESSAGE_BYTES = 1_048_576;
 
+function decodeRoomAttachment(raw: unknown): RoomAttachment {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("corrupt room websocket attachment");
+  }
+  const state: unknown = Reflect.get(raw, "state");
+  const roomIdHex: unknown = Reflect.get(raw, "roomIdHex");
+  if (typeof roomIdHex !== "string" || roomIdHex.length === 0) {
+    throw new Error("corrupt room websocket attachment roomIdHex");
+  }
+  if (state === "awaiting-hello") {
+    return { state: "awaiting-hello", roomIdHex };
+  }
+  if (state === "ready") {
+    const lastAckSeq: unknown = Reflect.get(raw, "lastAckSeq");
+    const readOnly: unknown = Reflect.get(raw, "readOnly");
+    if (typeof lastAckSeq !== "number" || !Number.isSafeInteger(lastAckSeq) || lastAckSeq < 0) {
+      throw new Error("corrupt room websocket attachment lastAckSeq");
+    }
+    if (readOnly !== undefined && typeof readOnly !== "boolean") {
+      throw new Error("corrupt room websocket attachment readOnly");
+    }
+    return {
+      state: "ready",
+      roomIdHex,
+      lastAckSeq,
+      ...(readOnly !== undefined ? { readOnly } : {}),
+    };
+  }
+  throw new Error("unknown room websocket attachment state");
+}
+
 type RoomAttachment =
   | { state: "awaiting-hello"; roomIdHex: string }
   | { state: "ready"; roomIdHex: string; lastAckSeq: number; readOnly?: boolean };
@@ -73,7 +104,7 @@ export class CordinaryRoom {
   constructor(private readonly deps: CordinaryRoomDeps) {}
 
   private attachment(ws: WebSocket): RoomAttachment {
-    return ws.deserializeAttachment() as RoomAttachment;
+    return decodeRoomAttachment(ws.deserializeAttachment());
   }
 
   private tryAttachment(ws: WebSocket): RoomAttachment | null {

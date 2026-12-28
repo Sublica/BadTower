@@ -50,6 +50,40 @@ const FAIL_TARGET_UNAVAILABLE = 1;
 const FAIL_MAILBOX_FULL = 3;
 const FAIL_INTERNAL_UNAVAILABLE = 4;
 
+function decodeAttachment(raw: unknown): Attachment {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("corrupt mailbox websocket attachment");
+  }
+  const state: unknown = Reflect.get(raw, "state");
+  if (state === "challenged") {
+    const nonce: unknown = Reflect.get(raw, "nonce");
+    const notAfter: unknown = Reflect.get(raw, "notAfter");
+    if (
+      !(nonce instanceof Uint8Array) || nonce.byteLength !== 32 ||
+      typeof notAfter !== "number" ||
+      !Number.isFinite(notAfter)
+    ) {
+      throw new Error("corrupt challenged mailbox websocket attachment");
+    }
+    return { state: "challenged", nonce, notAfter };
+  }
+  if (state === "ready") {
+    const inflightRaw: unknown = Reflect.get(raw, "inflight");
+    if (!Array.isArray(inflightRaw)) {
+      throw new Error("corrupt ready mailbox websocket attachment");
+    }
+    const inflight: number[] = [];
+    for (const seq of inflightRaw) {
+      if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0) {
+        throw new Error("corrupt ready mailbox websocket inflight sequence");
+      }
+      inflight.push(seq);
+    }
+    return { state: "ready", inflight };
+  }
+  throw new Error("unknown mailbox websocket attachment state");
+}
+
 type Attachment =
   | { state: "challenged"; nonce: Uint8Array; notAfter: number }
   | { state: "ready"; inflight: number[] };
@@ -116,7 +150,7 @@ export class CordinaryMailbox {
   constructor(private readonly deps: CordinaryMailboxDeps) {}
 
   private attachment(ws: WebSocket): Attachment {
-    return ws.deserializeAttachment() as Attachment;
+    return decodeAttachment(ws.deserializeAttachment());
   }
 
   private tryAttachment(ws: WebSocket): Attachment | null {

@@ -466,8 +466,8 @@ describe("cordinary.room.v1 BlindRoom Durable Object", () => {
         .toArray();
       expect(blocks.length).toBe(2);
       for (const row of blocks) {
-        expect(row.payload_type).toBe("blob");
-        const rawPayload: unknown = row.payload;
+        expect(row["payload_type"]).toBe("blob");
+        const rawPayload: unknown = row["payload"];
         const bytes =
           rawPayload instanceof ArrayBuffer
             ? new Uint8Array(rawPayload)
@@ -479,7 +479,7 @@ describe("cordinary.room.v1 BlindRoom Durable Object", () => {
         .exec("SELECT scope, key, value_json FROM pactium_objects")
         .toArray();
       for (const row of objs) {
-        expect(String(row.value_json)).not.toContain(SECRET_CANARY);
+        expect(String(row["value_json"])).not.toContain(SECRET_CANARY);
       }
     });
 

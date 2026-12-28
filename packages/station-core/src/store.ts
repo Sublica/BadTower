@@ -225,6 +225,10 @@ export class MailboxStore {
     const row = rows[0] as
       | { subject: unknown; revoked: unknown; via: unknown }
       | undefined;
+    if (row !== undefined && (!row || (row.revoked !== 0 && row.revoked !== 1)
+      || (row.via != null && row.via !== "native" && row.via !== "listener"))) {
+      throw new Error("corrupt mailbox metadata");
+    }
     this.meta = row === undefined
       ? { subject: null, revoked: false, via: null }
       : {
@@ -358,6 +362,7 @@ export class MailboxStore {
         const row = sql
           .exec("SELECT next FROM alloc WHERE id = 0")
           .toArray()[0] as { next: number } | undefined;
+        if (row !== undefined && (!Number.isSafeInteger(row.next) || row.next < 0)) throw new Error("corrupt mailbox allocator");
         let seeded = 0;
         let issued: number;
         if (row === undefined) {
@@ -373,6 +378,7 @@ export class MailboxStore {
           // sequence — and every later one — stays above the
           // pre-allocator epoch.
           issued = Math.max(row.next, SEQUENCE_FLOOR);
+          if (!Number.isSafeInteger(issued + 1)) throw new Error("mailbox allocator exhausted");
           sql.exec("UPDATE alloc SET next = ? WHERE id = 0", issued + 1);
         }
         sql.exec(
@@ -476,6 +482,11 @@ export class MailboxStore {
    * the allocator and existing packets untouched.
    */
   submitBatch(items: ReadonlyArray<{ handle: Uint8Array; body: Uint8Array }>): SubmitResult {
+    for (const item of items) {
+      if (!(item?.handle instanceof Uint8Array) || !(item.body instanceof Uint8Array)) {
+        throw new TypeError("invalid mailbox batch entry");
+      }
+    }
     if (items.length === 0) return { outcome: "accepted" };
     if (items.length === 1) {
       const only = items[0]!;
@@ -494,6 +505,7 @@ export class MailboxStore {
         const row = sql
           .exec("SELECT next FROM alloc WHERE id = 0")
           .toArray()[0] as { next: number } | undefined;
+        if (row !== undefined && (!Number.isSafeInteger(row.next) || row.next < 0)) throw new Error("corrupt mailbox allocator");
         let seeded = 0;
         let base: number;
         if (row === undefined) {
@@ -505,6 +517,7 @@ export class MailboxStore {
           seeded = 1;
         } else {
           base = Math.max(row.next, SEQUENCE_FLOOR);
+          if (!Number.isSafeInteger(base + items.length)) throw new Error("mailbox allocator exhausted");
           sql.exec("UPDATE alloc SET next = ? WHERE id = 0", base + items.length);
         }
         for (let i = 0; i < items.length; i += 1) {

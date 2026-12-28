@@ -18,6 +18,7 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import {
   ENVELOPE_DOMAIN_ROOM_CONFIG,
+  normalizeQuorumPolicyFromEnvelope,
   computeBinaryMerkleRoot,
   computeBinaryNextStateRoot,
 } from "@badtower/station-core";
@@ -573,6 +574,16 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
       expect(
         (await store.commitPactiumSnapshot({ proof: tamperedProof, snapshotCiphertext: snapCt, deltas })).ok,
       ).toBe(false);
+
+      const privateDelta = { ...deltas[0]!, nested: { writeTokenKeyHex: "synthetic" } };
+      for (const bad of [[privateDelta, ...deltas.slice(1)], [...deltas, deltas[0]!], [{ ...deltas[0]!, seq: -1 }]]) {
+        const rejected = await store.commitPactiumSnapshot({
+          proof: validProof, snapshotCiphertext: snapCt, deltas: bad,
+        });
+        expect(rejected.ok).toBe(false);
+      }
+      const privateProof = { ...validProof, metadata: { nextEpochAuthKeyHex: "synthetic" } };
+      expect((await store.commitPactiumSnapshot({ proof: privateProof, snapshotCiphertext: snapCt, deltas })).ok).toBe(false);
 
       // Valid 2-of-3 snapshot accepted
       const snapRes = await store.commitPactiumSnapshot({
@@ -1564,7 +1575,7 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
       const returnedProof = JSON.parse(
         new TextDecoder().decode(snapRes.snapshot.pactiumProofJson),
       ) as Record<string, unknown>;
-      expect(returnedProof.compactedParentHashes).toBeUndefined();
+      expect(returnedProof["compactedParentHashes"]).toBeUndefined();
 
       // R4-P0-03: surviving-parent causal anchor is persisted independently of headerChain!
       const anchorDbFiles = fs.readdirSync(dir).filter((f) => f.endsWith(".sqlite"));
@@ -1701,7 +1712,7 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
       const okReturnedProof = JSON.parse(
         new TextDecoder().decode(okSignedRes.snapshot.pactiumProofJson),
       ) as Record<string, unknown>;
-      expect(okReturnedProof.compactedParentHashes).toEqual([bytesToHex(ev2.event.eventHash)]);
+      expect(okReturnedProof["compactedParentHashes"]).toEqual([bytesToHex(ev2.event.eventHash)]);
 
       // P1-01: Legacy cached header from older build containing unattested
       // locally computed `compactedParentHashes` alongside a signed envelope
@@ -1717,7 +1728,7 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
         .get("blind-room", "snapshot-header-chain") as { value_json: string };
       const poisonedChain = JSON.parse(chainRow.value_json) as Array<Record<string, unknown>>;
       const lastHeader = poisonedChain[poisonedChain.length - 1]!;
-      lastHeader.compactedParentHashes = [bytesToHex(ev2.event.eventHash), poisonedLegacyHash];
+      lastHeader["compactedParentHashes"] = [bytesToHex(ev2.event.eventHash), poisonedLegacyHash];
       legacyDb
         .prepare(`UPDATE ${legacyTables[0]!.name} SET value_json = ? WHERE scope = ? AND key = ?`)
         .run(JSON.stringify(poisonedChain), "blind-room", "snapshot-header-chain");
@@ -1731,10 +1742,37 @@ describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
       const syncedProof = JSON.parse(
         new TextDecoder().decode(syncedSanitized.snapshot!.pactiumProofJson),
       ) as Record<string, unknown>;
-      expect(syncedProof.compactedParentHashes).toEqual([bytesToHex(ev2.event.eventHash)]);
+      expect(syncedProof["compactedParentHashes"]).toEqual([bytesToHex(ev2.event.eventHash)]);
+      const reopened = new DatabaseSync(path.join(dir, legacyDbFiles[0]!));
+      try {
+        lastHeader["envelope"] = { nested: [{ epochAuthKeyHex: "synthetic" }] };
+        reopened.prepare(`UPDATE ${legacyTables[0]!.name} SET value_json = ? WHERE scope = ? AND key = ?`)
+          .run(JSON.stringify(poisonedChain), "blind-room", "snapshot-header-chain");
+      } finally {
+        reopened.close();
+      }
+      await expect(store.getSnapshotHeaderChain()).rejects.toThrow(/forbidden private/);
+      await expect(store.syncBinary({ knownHeads: [], fromEpoch: 0, limit: 16 })).rejects.toThrow(/forbidden private/);
     } finally {
       await store.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+it("preserves all signed quorum restrictions without closing the default policy", () => {
+  const signer = {
+    keyId: "s", alg: PACTIUM_SIGNATURE_ALGORITHM, roles: ["writer"],
+    pubkey: encodeStandardBase64(generateMlDsa87KeyPair().publicKey),
+    validFrom: "2026-01-01T00:00:00Z", validTo: "2026-05-01T08:00:00+08:00",
+    revokedAt: "2026-05-01T00:00:00.000000001Z",
+  };
+  const policy = { mode: "roles", requiredRoles: ["writer"], eligibleSigners: [signer],
+    minSigners: 1, maxSignatures: 2, requireAllEntriesPinned: false };
+  expect(normalizeQuorumPolicyFromEnvelope(policy)).toEqual(policy);
+  expect(normalizeQuorumPolicyFromEnvelope({ mode: "single", minSigners: 1, eligibleSigners: [] })).not.toBeNull();
+  for (const change of [
+    { maxSignatures: 0 }, { requireAllEntriesPinned: "false" }, { requiredRoles: [1] },
+    { eligibleSigners: [signer, signer] }, { eligibleSigners: [{ ...signer, validTo: "invalid" }] },
+  ]) expect(normalizeQuorumPolicyFromEnvelope({ ...policy, ...change })).toBeNull();
 });

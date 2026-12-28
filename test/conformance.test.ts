@@ -160,13 +160,13 @@ async function runStep(
       const mailboxId = mailboxes.get(req.mailbox ?? "");
       if (mailboxId === undefined) throw new Error(`unknown mailbox ${String(req.mailbox)}`);
       const key = auth === "forged" ? randomBytes(32) : stationKey();
-      headers.Authorization = `Bearer ${invite(mailboxId, key, req.bindDeadline === "past")}`;
+      headers["Authorization"] = `Bearer ${invite(mailboxId, key, req.bindDeadline === "past")}`;
     }
     const body = req.body === undefined ? undefined : bodyBytes(req.body, mailboxes, saved);
     const res = await SELF.fetch(`${req.scheme ?? "https"}://station.test${req.path}`, {
       method: req.method,
       headers,
-      body: body === undefined || body.length === 0 ? undefined : body,
+      body: body === undefined || body.length === 0 ? null : body,
     });
     expect(res.status, `${req.method} ${req.path}`).toBe(step.expect.status);
     const expected = step.expect.body;

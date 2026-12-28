@@ -206,12 +206,12 @@ describe("station.mjs metrics-key", () => {
       `BADTOWER_STATION_KEY=${key}\n` +
       `BADTOWER_METRICS_KEY: ${stale}\n` +
       `BADTOWER_METRICS_KEY=${deployed} # rotated by ops\n`;
-    expect(parseDotenv(vars).BADTOWER_METRICS_KEY).toBe(deployed);
+    expect(parseDotenv(vars)["BADTOWER_METRICS_KEY"]).toBe(deployed);
     fs.writeFileSync(path.join(dir, ".dev.vars"), vars, { mode: 0o600 });
     await run(["metrics-key", "--dir", dir]);
     expect(fs.readFileSync(path.join(dir, "metrics.key"), "utf8").trim()).toBe(deployed);
     const after = fs.readFileSync(path.join(dir, ".dev.vars"), "utf8");
-    expect(parseDotenv(after).BADTOWER_METRICS_KEY).toBe(deployed);
+    expect(parseDotenv(after)["BADTOWER_METRICS_KEY"]).toBe(deployed);
     expect(
       after.split("\n").filter((line) => /^BADTOWER_METRICS_KEY\s*[=:]/.test(line)),
     ).toEqual([`BADTOWER_METRICS_KEY=${deployed}`]);
@@ -234,9 +234,9 @@ describe("station.mjs metrics-key", () => {
     expect(Buffer.from(metricsKey, "base64url")).toHaveLength(32);
     expect(after).toContain("OPTIONAL: \n");
     const parsed = parseDotenv(after);
-    expect(parsed.BADTOWER_STATION_KEY).toBe(key);
-    expect(parsed.OPTIONAL).toBe("");
-    expect(parsed.BADTOWER_METRICS_KEY).toBe(metricsKey);
+    expect(parsed["BADTOWER_STATION_KEY"]).toBe(key);
+    expect(parsed["OPTIONAL"]).toBe("");
+    expect(parsed["BADTOWER_METRICS_KEY"]).toBe(metricsKey);
   }, TEST_TIMEOUT);
 
   it("keeps a newline-terminated empty colon-form tail from absorbing the credential", async () => {
@@ -257,9 +257,9 @@ describe("station.mjs metrics-key", () => {
       const metricsKey = fs.readFileSync(path.join(dir, "metrics.key"), "utf8").trim();
       expect(Buffer.from(metricsKey, "base64url")).toHaveLength(32);
       const parsed = parseDotenv(after);
-      expect(parsed.BADTOWER_STATION_KEY).toBe(key);
-      expect(parsed.OPTIONAL).toBe("");
-      expect(parsed.BADTOWER_METRICS_KEY).toBe(metricsKey);
+      expect(parsed["BADTOWER_STATION_KEY"]).toBe(key);
+      expect(parsed["OPTIONAL"]).toBe("");
+      expect(parsed["BADTOWER_METRICS_KEY"]).toBe(metricsKey);
     }
   }, TEST_TIMEOUT);
 
@@ -278,15 +278,15 @@ describe("station.mjs metrics-key", () => {
       `SEALED="${shielded}"\n` +
       `BADTOWER_METRICS_KEY=${stale}\n` +
       `# keep this comment\n`;
-    expect(parseDotenv(vars).SEALED).toBe(shielded);
-    expect(parseDotenv(vars).BADTOWER_METRICS_KEY).toBe(stale);
+    expect(parseDotenv(vars)["SEALED"]).toBe(shielded);
+    expect(parseDotenv(vars)["BADTOWER_METRICS_KEY"]).toBe(stale);
     fs.writeFileSync(path.join(dir, ".dev.vars"), vars, { mode: 0o600 });
     await run(["metrics-key", "--dir", dir]);
     const after = fs.readFileSync(path.join(dir, ".dev.vars"), "utf8");
     expect(after).toContain(`SEALED="${shielded}"`);
     expect(after).toContain("# keep this comment");
-    expect(parseDotenv(after).SEALED).toBe(shielded);
-    expect(parseDotenv(after).BADTOWER_METRICS_KEY).toBe(stale);
+    expect(parseDotenv(after)["SEALED"]).toBe(shielded);
+    expect(parseDotenv(after)["BADTOWER_METRICS_KEY"]).toBe(stale);
     // Outside the sealed value, the credential collapses to one
     // canonical assignment; the embedded NAME= text is untouched.
     const outside = after.replace(`SEALED="${shielded}"`, "");

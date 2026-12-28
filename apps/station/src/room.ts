@@ -12,6 +12,10 @@
 import { DurableObject } from "cloudflare:workers";
 import {
   METRICS,
+  normalizeQuorumPolicyFromEnvelope,
+  validSnapshotProof,
+  validSnapshotDeltas,
+  validBlindCommit,
   createDurableObjectBlindRoomStore,
   hexToBytes,
   resolvePlan,
@@ -142,7 +146,22 @@ export class BlindRoom extends DurableObject<Env> {
             bodyJson: JSON.stringify({ ok: false, error: "room config body must be a JSON object" }),
           };
         }
-        input = parsed as RoomConfigRequest;
+        const quorum = parsed.quorumPolicy === undefined ? undefined : normalizeQuorumPolicyFromEnvelope(parsed.quorumPolicy);
+        const snapshot = parsed.snapshotPolicy;
+        const positive = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
+        if (quorum === null || (parsed.epoch !== undefined && (!Number.isSafeInteger(parsed.epoch) || parsed.epoch < 0))
+          || (parsed.mode !== undefined && parsed.mode !== "patch" && parsed.mode !== "replace")
+          || (parsed.maxPayloadBytes !== undefined && !positive(parsed.maxPayloadBytes))
+          || [parsed.requireEpochBlindToken, parsed.requireQuorumOnEpochAdvance].some(v => v !== undefined && typeof v !== "boolean")
+          || [parsed.stateRootHex, parsed.writeTokenKeyHex, parsed.epochAuthKeyHex].some(v => v !== undefined && typeof v !== "string")
+          || (snapshot !== undefined && (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)
+            || (snapshot.maxDeltasBeforeCompaction !== undefined && !positive(snapshot.maxDeltasBeforeCompaction))
+            || [snapshot.enabled, snapshot.requireConsistencyProof, snapshot.requireQuorumSignature, snapshot.pruneIntermediateDeltas]
+              .some(v => v !== undefined && typeof v !== "boolean")))) {
+          return { ok: false, status: 400, bodyJson: JSON.stringify({ ok: false, error: "invalid room configuration" }) };
+        }
+        if (quorum) parsed.quorumPolicy = quorum;
+        input = parsed;
       } catch {
         return {
           ok: false,
@@ -212,7 +231,7 @@ export class BlindRoom extends DurableObject<Env> {
       const rec = parsed as Record<string, unknown>;
       // R4-P0-01: Never treat a wrapper body carrying private/control fields as
       // a bare public envelope — require an explicit `rec.envelope` object.
-      if (rec.envelope === undefined) {
+      if (rec["envelope"] === undefined) {
         if (
           "nextWriteTokenKeyHex" in rec ||
           "writeTokenKeyHex" in rec ||
@@ -233,17 +252,17 @@ export class BlindRoom extends DurableObject<Env> {
           };
         }
       }
-      const envelope = rec.envelope ?? rec;
+      const envelope = rec["envelope"] ?? rec;
       const outcome = await this.store.advanceEpoch({
         envelope,
-        ...(typeof rec.nextWriteTokenKeyHex === "string"
-          ? { nextWriteTokenKeyHex: rec.nextWriteTokenKeyHex }
+        ...(typeof rec["nextWriteTokenKeyHex"] === "string"
+          ? { nextWriteTokenKeyHex: rec["nextWriteTokenKeyHex"] }
           : {}),
-        ...(typeof rec.prevEpoch === "number" ? { prevEpoch: rec.prevEpoch } : {}),
-        ...(typeof rec.nextEpoch === "number" ? { nextEpoch: rec.nextEpoch } : {}),
-        ...(typeof rec.payloadCid === "string" ? { payloadCid: rec.payloadCid } : {}),
-        ...(typeof rec.keyBundleCid === "string" ? { keyBundleCid: rec.keyBundleCid } : {}),
-        ...(typeof rec.epochAuthKeyHex === "string" ? { epochAuthKeyHex: rec.epochAuthKeyHex } : {}),
+        ...(typeof rec["prevEpoch"] === "number" ? { prevEpoch: rec["prevEpoch"] } : {}),
+        ...(typeof rec["nextEpoch"] === "number" ? { nextEpoch: rec["nextEpoch"] } : {}),
+        ...(typeof rec["payloadCid"] === "string" ? { payloadCid: rec["payloadCid"] } : {}),
+        ...(typeof rec["keyBundleCid"] === "string" ? { keyBundleCid: rec["keyBundleCid"] } : {}),
+        ...(typeof rec["epochAuthKeyHex"] === "string" ? { epochAuthKeyHex: rec["epochAuthKeyHex"] } : {}),
       });
       if (!outcome.ok) {
         const status = outcome.failure === "epoch-mismatch" ? 409 : 403;
@@ -281,11 +300,12 @@ export class BlindRoom extends DurableObject<Env> {
         !parsed ||
         typeof parsed !== "object" ||
         Array.isArray(parsed) ||
-        typeof (parsed as Record<string, unknown>).ciphertextBase64 !== "string"
+        typeof (parsed as Record<string, unknown>)["ciphertextBase64"] !== "string"
       ) {
         return { ok: false, status: 400, bodyJson: "" };
       }
       const input = parsed as { commit: BlindCommit; ciphertextBase64: string };
+      if (!validBlindCommit(input.commit)) return { ok: false, status: 400, bodyJson: "" };
       const bytes = decodeStrictStandardBase64(input.ciphertextBase64);
       if (bytes === null) {
         return {
@@ -328,7 +348,7 @@ export class BlindRoom extends DurableObject<Env> {
         !parsed ||
         typeof parsed !== "object" ||
         Array.isArray(parsed) ||
-        typeof (parsed as Record<string, unknown>).snapshotCiphertextBase64 !== "string"
+        typeof (parsed as Record<string, unknown>)["snapshotCiphertextBase64"] !== "string"
       ) {
         return { ok: false, status: 400, bodyJson: "" };
       }
@@ -338,6 +358,10 @@ export class BlindRoom extends DurableObject<Env> {
         deltas?: readonly SnapshotDeltaEntry[];
         expectedPrevStateRoot?: string;
       };
+      if (!validSnapshotProof(input.proof) || (input.deltas !== undefined && !validSnapshotDeltas(input.deltas))
+        || (input.expectedPrevStateRoot !== undefined && typeof input.expectedPrevStateRoot !== "string")) {
+        return { ok: false, status: 400, bodyJson: "" };
+      }
       const bytes = decodeStrictStandardBase64(input.snapshotCiphertextBase64);
       if (bytes === null) {
         return {

@@ -13,7 +13,7 @@
     "node": ">=22.0.0"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p test/tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p test/tsconfig.json && tsc --noEmit -p test/tsconfig.node.json",
     "check:version": "node scripts/check-version.mjs",
     "check:scripts": "node --check scripts/station.mjs && node --check scripts/check-version.mjs && node --check scripts/interop.mjs && node --check scripts/container-healthcheck.mjs && sh -n scripts/container-entrypoint.sh",
     "check:generated": "wrangler types apps/station/worker-configuration.d.ts --check -c apps/station/wrangler.jsonc",

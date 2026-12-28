@@ -473,65 +473,137 @@ function matchesExpectedDomain(
   return typeof expected === "string" ? actual === expected : expected.includes(actual);
 }
 
-function normalizeQuorumPolicyFromEnvelope(raw: unknown): QuorumPolicyConfig | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const obj = raw as Record<string, unknown>;
-  const rawSigners = obj.eligibleSigners;
-  if (!Array.isArray(rawSigners) || rawSigners.length === 0 || rawSigners.length > MAX_ENVELOPE_SIGNATURES) {
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function isSafeNonNegativeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+function isIsoTimestamp(value: unknown): value is string {
+  return typeof value === "string" && parseStrictRfc3339Nanos(value) !== null;
+}
+
+function decodeRoleArray(raw: unknown): readonly string[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") return null;
+    out.push(item);
+  }
+  return out;
+}
+
+export function normalizeQuorumPolicyFromEnvelope(raw: unknown): QuorumPolicyConfig | null {
+  if (!isPlainObject(raw)) return null;
+  const rawSigners = raw["eligibleSigners"];
+  if (!Array.isArray(rawSigners) || rawSigners.length > MAX_ENVELOPE_SIGNATURES) {
     return null;
   }
-  const minSigners = obj.minSigners;
+  const minSigners = raw["minSigners"];
   if (
-    typeof minSigners !== "number" ||
-    !Number.isInteger(minSigners) ||
+    !isSafeNonNegativeInt(minSigners) ||
     minSigners < 1 ||
-    minSigners > rawSigners.length
+    (rawSigners.length > 0 && minSigners > rawSigners.length) ||
+    (rawSigners.length === 0 && minSigners > MAX_ENVELOPE_SIGNATURES)
   ) {
     return null;
   }
-  const mode =
-    obj.mode === "single" || obj.mode === "roles" || obj.mode === "threshold"
-      ? obj.mode
-      : minSigners > 1
-        ? "threshold"
-        : "single";
+  const rawMode = raw["mode"];
+  let mode: QuorumPolicyConfig["mode"];
+  if (rawMode === undefined) {
+    mode = minSigners > 1 ? "threshold" : "single";
+  } else if (rawMode === "single" || rawMode === "roles" || rawMode === "threshold") {
+    mode = rawMode;
+  } else {
+    return null;
+  }
+  const maxSignaturesRaw = raw["maxSignatures"];
+  if (
+    maxSignaturesRaw !== undefined &&
+    (!isSafeNonNegativeInt(maxSignaturesRaw) ||
+      maxSignaturesRaw < 1 ||
+      maxSignaturesRaw > MAX_ENVELOPE_SIGNATURES)
+  ) {
+    return null;
+  }
+  const requireAllEntriesPinnedRaw = raw["requireAllEntriesPinned"];
+  if (
+    requireAllEntriesPinnedRaw !== undefined &&
+    typeof requireAllEntriesPinnedRaw !== "boolean"
+  ) {
+    return null;
+  }
+  const reqRolesRaw = raw["requiredRoles"];
+  let requiredRoles: readonly string[] | undefined;
+  if (reqRolesRaw !== undefined) {
+    const parsedRoles = decodeRoleArray(reqRolesRaw);
+    if (parsedRoles === null) return null;
+    requiredRoles = parsedRoles;
+  }
+  if (mode === "roles" && (requiredRoles === undefined || requiredRoles.length === 0)) {
+    return null;
+  }
   const seen = new Set<string>();
   const eligibleSigners: EligibleSigner[] = [];
   for (const item of rawSigners) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
-    const rec = item as Record<string, unknown>;
-    if (typeof rec.keyId !== "string" || rec.keyId.length === 0 || seen.has(rec.keyId)) {
+    if (!isPlainObject(item)) return null;
+    const keyId = item["keyId"];
+    if (typeof keyId !== "string" || keyId.length === 0 || seen.has(keyId)) {
       return null;
     }
-    seen.add(rec.keyId);
+    seen.add(keyId);
+    const algRaw = item["alg"];
+    if (algRaw !== undefined && algRaw !== PACTIUM_SIGNATURE_ALGORITHM) {
+      return null;
+    }
     let pubkeyB64: string | null = null;
-    if (typeof rec.pubkey === "string" && rec.pubkey.length > 0) {
-      const decoded = decodeStrictStandardBase64(rec.pubkey);
+    const pubkeyRaw = item["pubkey"];
+    const pubkeyHexRaw = item["pubkeyHex"];
+    if (pubkeyRaw !== undefined) {
+      if (typeof pubkeyRaw !== "string" || pubkeyRaw.length === 0) return null;
+      const decoded = decodeStrictStandardBase64(pubkeyRaw);
       if (decoded !== null && decoded.length === 2592) {
-        pubkeyB64 = rec.pubkey;
+        pubkeyB64 = pubkeyRaw;
       }
-    } else if (typeof rec.pubkeyHex === "string" && /^[0-9a-f]{5184}$/u.test(rec.pubkeyHex)) {
-      pubkeyB64 = encodeStandardBase64(hexToBytes(rec.pubkeyHex));
+    } else if (pubkeyHexRaw !== undefined) {
+      if (typeof pubkeyHexRaw !== "string" || !/^[0-9a-f]{5184}$/u.test(pubkeyHexRaw)) {
+        return null;
+      }
+      pubkeyB64 = encodeStandardBase64(hexToBytes(pubkeyHexRaw));
     }
     if (pubkeyB64 === null) return null;
-    const roles = Array.isArray(rec.roles)
-      ? rec.roles.filter((r): r is string => typeof r === "string")
-      : [];
+    let roles: readonly string[] | undefined;
+    const rolesRaw = item["roles"];
+    if (rolesRaw !== undefined) {
+      const parsedRoles = decodeRoleArray(rolesRaw);
+      if (parsedRoles === null) return null;
+      roles = parsedRoles;
+    }
+    const validFrom = item["validFrom"];
+    if (validFrom !== undefined && !isIsoTimestamp(validFrom)) return null;
+    const validTo = item["validTo"];
+    if (validTo !== undefined && !isIsoTimestamp(validTo)) return null;
+    const revokedAt = item["revokedAt"];
+    if (revokedAt !== undefined && !isIsoTimestamp(revokedAt)) return null;
     eligibleSigners.push({
-      keyId: rec.keyId,
+      keyId,
       alg: PACTIUM_SIGNATURE_ALGORITHM,
       pubkey: pubkeyB64,
-      ...(roles.length > 0 ? { roles } : {}),
+      ...(roles !== undefined && roles.length > 0 ? { roles } : {}),
+      ...(validFrom !== undefined ? { validFrom } : {}),
+      ...(validTo !== undefined ? { validTo } : {}),
+      ...(revokedAt !== undefined ? { revokedAt } : {}),
     });
   }
-  const requiredRoles = Array.isArray(obj.requiredRoles)
-    ? obj.requiredRoles.filter((r): r is string => typeof r === "string")
-    : undefined;
   return {
     mode,
     minSigners,
     eligibleSigners,
     ...(requiredRoles !== undefined && requiredRoles.length > 0 ? { requiredRoles } : {}),
+    ...(maxSignaturesRaw !== undefined ? { maxSignatures: maxSignaturesRaw } : {}),
+    ...(requireAllEntriesPinnedRaw !== undefined
+      ? { requireAllEntriesPinned: requireAllEntriesPinnedRaw }
+      : {}),
   };
 }
 
@@ -591,7 +663,7 @@ function stripForbiddenKeysDeep(raw: unknown, seen = new WeakSet<object>()): unk
 
 function validateSignatureEntryKeys(raw: unknown): string | null {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const sigs = (raw as Record<string, unknown>).signatures;
+  const sigs = (raw as Record<string, unknown>)["signatures"];
   if (!Array.isArray(sigs)) return null;
   for (const entry of sigs) {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
@@ -632,21 +704,19 @@ function sanitizePublicEnvelope(raw: unknown): unknown {
   const obj = raw as Record<string, unknown>;
   if (
     "core" in obj &&
-    obj.core !== null &&
-    typeof obj.core === "object" &&
-    !Array.isArray(obj.core)
+    isPlainObject(obj["core"])
   ) {
     return {
-      v: obj.v,
-      cryptoSuite: obj.cryptoSuite,
-      domain: obj.domain,
-      core: stripForbiddenKeysDeep(obj.core),
-      signatures: sanitizeSignatureEntries(obj.signatures),
+      v: obj["v"],
+      cryptoSuite: obj["cryptoSuite"],
+      domain: obj["domain"],
+      core: stripForbiddenKeysDeep(obj["core"]),
+      signatures: sanitizeSignatureEntries(obj["signatures"]),
     };
   }
   const cleanFlat = stripForbiddenKeysDeep(obj) as Record<string, unknown>;
   if ("signatures" in cleanFlat) {
-    cleanFlat.signatures = sanitizeSignatureEntries(cleanFlat.signatures);
+    cleanFlat["signatures"] = sanitizeSignatureEntries(cleanFlat["signatures"]);
   }
   return cleanFlat;
 }
@@ -666,7 +736,7 @@ function parseSignedCompactedAnchors(
   if (!("compactedParentHashes" in core)) {
     return { ok: true, hasField: false, anchors: [] };
   }
-  const raw = core.compactedParentHashes;
+  const raw = core["compactedParentHashes"];
   if (!Array.isArray(raw)) {
     return { ok: false, reason: "signed compactedParentHashes must be an array" };
   }
@@ -696,24 +766,58 @@ function verifiedEnvelopeCompactedAnchors(
   );
   if (!verified.ok) return [];
   if (
-    verified.core.prevStateRoot !== bytesToHex(Uint8Array.from(header.prevStateRoot)) ||
-    verified.core.deltaMerkleRoot !== bytesToHex(Uint8Array.from(header.deltaMerkleRoot)) ||
-    verified.core.nextStateRoot !== bytesToHex(Uint8Array.from(header.nextStateRoot)) ||
-    verified.core.snapshotCid !== bytesToHex(Uint8Array.from(header.snapshotCid))
+    verified.core["prevStateRoot"] !== bytesToHex(Uint8Array.from(header.prevStateRoot)) ||
+    verified.core["deltaMerkleRoot"] !== bytesToHex(Uint8Array.from(header.deltaMerkleRoot)) ||
+    verified.core["nextStateRoot"] !== bytesToHex(Uint8Array.from(header.nextStateRoot)) ||
+    verified.core["snapshotCid"] !== bytesToHex(Uint8Array.from(header.snapshotCid))
   ) {
     return [];
   }
-  if ("epoch" in verified.core && verified.core.epoch !== header.epoch) {
+  if ("epoch" in verified.core && verified.core["epoch"] !== header.epoch) {
     return [];
   }
   const parsed = parseSignedCompactedAnchors(verified.core);
   return parsed.ok && parsed.hasField ? parsed.anchors : [];
 }
 
+function assertPublicRecord(value: unknown): asserts value is Record<string, unknown> {
+  if (!isPlainObject(value)) throw new Error("invalid stored public record");
+  if (hasForbiddenPublicEnvelopeKey(value)) throw new Error("forbidden private key field in stored record");
+}
+
+export function validSnapshotDeltas(value: unknown): value is SnapshotDeltaEntry[] {
+  return Array.isArray(value) && Array.from(value).every(d => isPlainObject(d)
+    && isSafeNonNegativeInt(d["seq"]) && isSafeNonNegativeInt(d["epoch"])
+    && typeof d["commitHash"] === "string" && d["commitHash"].startsWith("sha256:") && HEX_64.test(d["commitHash"].slice(7))
+    && typeof d["payloadCid"] === "string" && d["payloadCid"].startsWith("cid:sha256:") && HEX_64.test(d["payloadCid"].slice(11)))
+    && !hasForbiddenPublicEnvelopeKey(value);
+}
+
+export function validSnapshotProof(value: unknown): value is SnapshotProof {
+  if (!isPlainObject(value) || value["kind"] !== "pactium.snapshot-proof" || value["protocol"] !== "pactium.v1"
+    || !isPlainObject(value["checkpoint"]) || !Array.isArray(value["checkpoint"]["signatures"])
+    || !value["checkpoint"]["signatures"].every(isPlainObject) || !isPlainObject(value["prevLedgerHead"])
+    || !isPlainObject(value["nextLedgerHead"]) || !isPlainObject(value["ledgerConsistencyProof"])
+    || !Array.isArray(value["deltaInclusionProofs"]) || !value["deltaInclusionProofs"].every(isPlainObject)) return false;
+  const cp = value["checkpoint"];
+  if (!isSafeNonNegativeInt(cp["deltaCount"]) || !isSafeNonNegativeInt(cp["epoch"])
+    || !isSafeNonNegativeInt(cp["snapshotBytes"]) || typeof cp["snapshotCid"] !== "string") return false;
+  return (value["deltas"] === undefined || validSnapshotDeltas(value["deltas"])) && !hasForbiddenPublicEnvelopeKey(value);
+}
+
+export function validBlindCommit(value: unknown): value is BlindCommit {
+  return isPlainObject(value) && value["kind"] === "pactium.blind-commit" && value["protocol"] === "pactium.v1"
+    && typeof value["commitHash"] === "string" && typeof value["payloadCid"] === "string"
+    && isSafeNonNegativeInt(value["payloadBytes"]) && isSafeNonNegativeInt(value["epoch"]) && isSafeNonNegativeInt(value["seq"])
+    && Array.isArray(value["parentHashes"]) && value["parentHashes"].every(hash => typeof hash === "string")
+    && !hasForbiddenPublicEnvelopeKey(value);
+}
+
 function sanitizeHeaderRecord(
   header: SnapshotTransitionHeaderRecord,
   quorumPolicy: QuorumPolicyConfig | null,
 ): SnapshotTransitionHeaderRecord {
+  assertPublicRecord(header);
   const verifiedAnchors = verifiedEnvelopeCompactedAnchors(header, quorumPolicy);
   const { compactedParentHashes: _legacy, ...rest } = header;
   return verifiedAnchors.length > 0
@@ -898,7 +1002,7 @@ function validateReplayTimestamp(
   nowMs: number,
   maxClockSkewMs: number,
 ): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
-  const rawTs = core.issuedAt ?? core.createdAt;
+  const rawTs = core["issuedAt"] ?? core["createdAt"];
   if (rawTs === undefined) return { ok: true };
   const tsNanos = parseStrictRfc3339Nanos(rawTs);
   if (tsNanos === null) {
@@ -941,32 +1045,33 @@ function verifyWrappedOrFlatEnvelope(
     return { ok: false, reason: sigKeyErr };
   }
 
+  if (quorumPolicy && !quorumPolicy.eligibleSigners.length) {
+    return { ok: false, reason: "quorum policy has empty eligibleSigners" };
+  }
   // Path A: Wrapped-core envelope `{ v: 1, cryptoSuite, domain, core, signatures }`
   if (
     "domain" in obj &&
-    typeof obj.domain === "string" &&
+    typeof obj["domain"] === "string" &&
     "core" in obj &&
-    obj.core !== null &&
-    typeof obj.core === "object" &&
-    !Array.isArray(obj.core)
+    isPlainObject(obj["core"])
   ) {
-    if (obj.v !== ENVELOPE_VERSION_V1 || obj.cryptoSuite !== PACTIUM_CRYPTO_SUITE) {
+    if (obj["v"] !== ENVELOPE_VERSION_V1 || obj["cryptoSuite"] !== PACTIUM_CRYPTO_SUITE) {
       return { ok: false, reason: "unsupported envelope version or cryptoSuite" };
     }
-    if (!matchesExpectedDomain(obj.domain, expectedDomain)) {
-      return { ok: false, reason: `unexpected envelope domain ${obj.domain}` };
+    if (!matchesExpectedDomain(obj["domain"], expectedDomain)) {
+      return { ok: false, reason: `unexpected envelope domain ${obj["domain"]}` };
     }
     if (
-      !Array.isArray(obj.signatures) ||
-      obj.signatures.length === 0 ||
-      obj.signatures.length > MAX_ENVELOPE_SIGNATURES
+      !Array.isArray(obj["signatures"]) ||
+      obj["signatures"].length === 0 ||
+      obj["signatures"].length > (quorumPolicy?.maxSignatures ?? MAX_ENVELOPE_SIGNATURES)
     ) {
       return { ok: false, reason: `envelope must carry 1..${MAX_ENVELOPE_SIGNATURES} signatures` };
     }
     let signingInput: Uint8Array;
     try {
-      const canonical = canonicalString(obj.core);
-      signingInput = utf8Encode(`${obj.domain}\0${canonical}`);
+      const canonical = canonicalString(obj["core"]);
+      signingInput = utf8Encode(`${obj["domain"]}\0${canonical}`);
     } catch {
       return { ok: false, reason: "envelope core failed JCS canonicalization" };
     }
@@ -980,7 +1085,7 @@ function verifyWrappedOrFlatEnvelope(
     const verifiedKeyIds: string[] = [];
     const satisfiedRoles = new Set<string>();
 
-    for (const entry of obj.signatures) {
+    for (const entry of obj["signatures"]) {
       if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
         return { ok: false, reason: "malformed signature entry" };
       }
@@ -990,40 +1095,47 @@ function verifyWrappedOrFlatEnvelope(
           return { ok: false, reason: `unexpected signature entry field ${field}` };
         }
       }
-      if (sigObj.alg !== PACTIUM_SIGNATURE_ALGORITHM) {
+      if (sigObj["alg"] !== PACTIUM_SIGNATURE_ALGORITHM) {
         return { ok: false, reason: "unsupported signature algorithm" };
       }
-      if (typeof sigObj.keyId !== "string" || sigObj.keyId.length === 0) {
+      if (typeof sigObj["keyId"] !== "string" || sigObj["keyId"].length === 0) {
         return { ok: false, reason: "missing keyId" };
       }
-      const pairKey = `${sigObj.alg}:${sigObj.keyId}`;
+      const pairKey = `${sigObj["alg"]}:${sigObj["keyId"]}`;
       if (seen.has(pairKey)) return { ok: false, reason: "duplicate signer keyId" };
       seen.add(pairKey);
 
-      if (typeof sigObj.sig !== "string") return { ok: false, reason: "missing signature bytes" };
-      const sigBytes = decodeStrictStandardBase64(sigObj.sig);
+      if (typeof sigObj["sig"] !== "string") return { ok: false, reason: "missing signature bytes" };
+      const sigBytes = decodeStrictStandardBase64(sigObj["sig"]);
       if (sigBytes === null) return { ok: false, reason: "invalid base64 signature" };
 
       let pubBytes: Uint8Array | null = null;
       if (eligibleByKeyId.size > 0) {
-        const pinned = eligibleByKeyId.get(sigObj.keyId);
-        if (!pinned) return { ok: false, reason: `unpinned signer ${sigObj.keyId}` };
+        const pinned = eligibleByKeyId.get(sigObj["keyId"]);
+        if (!pinned) {
+          if (quorumPolicy?.requireAllEntriesPinned === false) continue;
+          return { ok: false, reason: `unpinned signer ${sigObj["keyId"]}` };
+        }
+        const at = obj["core"]["issuedAt"] ?? obj["core"]["createdAt"];
+        if (at !== undefined && !isIsoTimestamp(at)) return { ok: false, reason: "invalid envelope timestamp" };
+        const window = checkSignerWindow(pinned, at);
+        if (!window.ok) return window;
         pubBytes = decodeStrictStandardBase64(pinned.pubkey);
-        if (typeof sigObj.pubkey === "string") {
-          const embedded = decodeStrictStandardBase64(sigObj.pubkey);
+        if (typeof sigObj["pubkey"] === "string") {
+          const embedded = decodeStrictStandardBase64(sigObj["pubkey"]);
           if (!embedded || !pubBytes || !constantTimeBytesEqual(embedded, pubBytes)) {
             return { ok: false, reason: "embedded pubkey mismatches pinned signer" };
           }
         }
         for (const r of pinned.roles ?? []) satisfiedRoles.add(r);
-      } else if (typeof sigObj.pubkey === "string") {
-        pubBytes = decodeStrictStandardBase64(sigObj.pubkey);
+      } else if (typeof sigObj["pubkey"] === "string") {
+        pubBytes = decodeStrictStandardBase64(sigObj["pubkey"]);
       }
       if (pubBytes === null) return { ok: false, reason: "missing signer public key" };
       if (!verifyMlDsa87(pubBytes, signingInput, sigBytes)) {
-        return { ok: false, reason: `ML-DSA-87 verification failed for ${sigObj.keyId}` };
+        return { ok: false, reason: `ML-DSA-87 verification failed for ${sigObj["keyId"]}` };
       }
-      verifiedKeyIds.push(sigObj.keyId);
+      verifiedKeyIds.push(sigObj["keyId"]);
     }
 
     const minSigners = quorumPolicy?.minSigners ?? 1;
@@ -1035,11 +1147,13 @@ function verifyWrappedOrFlatEnvelope(
         return { ok: false, reason: `required role ${role} missing` };
       }
     }
-    return { ok: true, core: obj.core as Record<string, unknown>, domain: obj.domain, verifiedKeyIds };
+    return { ok: true, core: obj["core"] as Record<string, unknown>, domain: obj["domain"], verifiedKeyIds };
   }
 
   // Path B: Pactium flat SignedEnvelope
   if (quorumPolicy && quorumPolicy.eligibleSigners.length > 0) {
+    const at = obj["issuedAt"] ?? obj["createdAt"];
+    if (at !== undefined && !isIsoTimestamp(at)) return { ok: false, reason: "invalid envelope timestamp" };
     const domainsToTry: readonly string[] =
       expectedDomain === undefined
         ? [ENVELOPE_DOMAINS.blindCommit]
@@ -1051,7 +1165,7 @@ function verifyWrappedOrFlatEnvelope(
       const res = verifyQuorumEnvelope(
         obj as Parameters<typeof verifyQuorumEnvelope>[0],
         quorumPolicy,
-        { domain: dom },
+        { domain: dom, at },
       );
       if (res.ok) {
         return {
@@ -1071,8 +1185,8 @@ function verifyWrappedOrFlatEnvelope(
 export class BlindRoomStore {
   private readonly storage: PactiumStoragePort;
   private readonly capacityBytesFn: () => number;
-  private readonly databaseBytesFn?: () => number;
-  private readonly meter?: StoreMeter;
+  private readonly databaseBytesFn: (() => number) | undefined;
+  private readonly meter: StoreMeter | undefined;
   private readonly binaryTokenDomain: Uint8Array;
   private readonly enforceReplayWindow: boolean;
   private readonly maxClockSkewMs: number;
@@ -1103,7 +1217,7 @@ export class BlindRoomStore {
       this.maxClockSkewMs,
     );
     if (!tsCheck.ok) return tsCheck;
-    const rawNonce = core.nonce;
+    const rawNonce = core["nonce"];
     if (rawNonce === undefined) return { ok: true };
     if (typeof rawNonce !== "string" || rawNonce.length === 0 || rawNonce.length > 128) {
       return { ok: false, reason: "envelope nonce must be a non-empty string <= 128 chars" };
@@ -1255,13 +1369,13 @@ export class BlindRoomStore {
             throw new Error(`room reconfiguration unauthorized: ${verified.reason}`);
           }
           const core = verified.core;
-          if (core.roomId !== roomIdHex) {
+          if (core["roomId"] !== roomIdHex) {
             throw new Error("room reconfiguration unauthorized: roomId mismatch");
           }
-          if (core.prevEpoch !== existing.epoch) {
+          if (core["prevEpoch"] !== existing.epoch) {
             throw new Error("room reconfiguration unauthorized: prevEpoch mismatch");
           }
-          const nextEp = core.nextEpoch;
+          const nextEp = core["nextEpoch"];
           if (
             typeof nextEp !== "number" ||
             !Number.isInteger(nextEp) ||
@@ -1288,44 +1402,44 @@ export class BlindRoomStore {
             signedReplacePolicy = false;
 
             const hasMutationInCore =
-              core.writeTokenKeyHex !== undefined ||
-              core.epochAuthKeyHex !== undefined ||
-              core.quorumPolicy !== undefined ||
-              core.stateRootHex !== undefined ||
-              core.snapshotPolicy !== undefined ||
-              core.maxPayloadBytes !== undefined ||
-              core.requireEpochBlindToken !== undefined ||
-              core.requireQuorumOnEpochAdvance !== undefined ||
-              core.replacePolicy === true;
+              core["writeTokenKeyHex"] !== undefined ||
+              core["epochAuthKeyHex"] !== undefined ||
+              core["quorumPolicy"] !== undefined ||
+              core["stateRootHex"] !== undefined ||
+              core["snapshotPolicy"] !== undefined ||
+              core["maxPayloadBytes"] !== undefined ||
+              core["requireEpochBlindToken"] !== undefined ||
+              core["requireQuorumOnEpochAdvance"] !== undefined ||
+              core["replacePolicy"] === true;
             if (hasMutationInCore && nextEp !== existing.epoch + 1) {
               throw new Error(
                 "room reconfiguration unauthorized: non-idempotent policy/key change requires nextEpoch = prevEpoch + 1",
               );
             }
-            if (typeof core.writeTokenKeyHex === "string") {
-              if (!HEX_64.test(core.writeTokenKeyHex) || isAllZero(hexToBytes(core.writeTokenKeyHex))) {
+            if (typeof core["writeTokenKeyHex"] === "string") {
+              if (!HEX_64.test(core["writeTokenKeyHex"]) || isAllZero(hexToBytes(core["writeTokenKeyHex"]))) {
                 throw new Error("room reconfiguration unauthorized: invalid signed writeTokenKeyHex");
               }
-              if (input.writeTokenKey !== undefined && bytesToHex(input.writeTokenKey) !== core.writeTokenKeyHex) {
+              if (input.writeTokenKey !== undefined && bytesToHex(input.writeTokenKey) !== core["writeTokenKeyHex"]) {
                 throw new Error("room reconfiguration unauthorized: writeTokenKeyHex disagrees with signed envelope");
               }
-              signedWriteTokenKeyHex = core.writeTokenKeyHex;
+              signedWriteTokenKeyHex = core["writeTokenKeyHex"];
             } else if (input.writeTokenKey !== undefined && bytesToHex(input.writeTokenKey) !== existing.writeTokenKeyHex) {
               throw new Error("room reconfiguration unauthorized: unsigned writeTokenKey override rejected");
             }
-            if (typeof core.epochAuthKeyHex === "string") {
-              if (!HEX_64.test(core.epochAuthKeyHex) || isAllZero(hexToBytes(core.epochAuthKeyHex))) {
+            if (typeof core["epochAuthKeyHex"] === "string") {
+              if (!HEX_64.test(core["epochAuthKeyHex"]) || isAllZero(hexToBytes(core["epochAuthKeyHex"]))) {
                 throw new Error("room reconfiguration unauthorized: invalid signed epochAuthKeyHex");
               }
-              if (input.epochAuthKey !== undefined && bytesToHex(input.epochAuthKey) !== core.epochAuthKeyHex) {
+              if (input.epochAuthKey !== undefined && bytesToHex(input.epochAuthKey) !== core["epochAuthKeyHex"]) {
                 throw new Error("room reconfiguration unauthorized: epochAuthKeyHex disagrees with signed envelope");
               }
-              signedEpochAuthKeyHex = core.epochAuthKeyHex;
+              signedEpochAuthKeyHex = core["epochAuthKeyHex"];
             } else if (input.epochAuthKey !== undefined && bytesToHex(input.epochAuthKey) !== existing.epochAuthKeyHex) {
               throw new Error("room reconfiguration unauthorized: unsigned epochAuthKey override rejected");
             }
-            if (core.quorumPolicy !== undefined) {
-              const parsedQuorum = normalizeQuorumPolicyFromEnvelope(core.quorumPolicy);
+            if (core["quorumPolicy"] !== undefined) {
+              const parsedQuorum = normalizeQuorumPolicyFromEnvelope(core["quorumPolicy"]);
               if (parsedQuorum === null) {
                 throw new Error("room reconfiguration unauthorized: invalid signed quorumPolicy");
               }
@@ -1333,19 +1447,19 @@ export class BlindRoomStore {
             } else if (input.quorumPolicy !== undefined) {
               throw new Error("room reconfiguration unauthorized: unsigned quorumPolicy override rejected");
             }
-            if (typeof core.stateRootHex === "string" && HEX_64.test(core.stateRootHex)) {
-              signedStateRoot = hexToBytes(core.stateRootHex);
+            if (typeof core["stateRootHex"] === "string" && HEX_64.test(core["stateRootHex"])) {
+              signedStateRoot = hexToBytes(core["stateRootHex"]);
             }
-            if (typeof core.requireEpochBlindToken === "boolean") {
-              signedRequireEpochBlindToken = core.requireEpochBlindToken;
+            if (typeof core["requireEpochBlindToken"] === "boolean") {
+              signedRequireEpochBlindToken = core["requireEpochBlindToken"];
             } else if (
               input.requireEpochBlindToken !== undefined &&
               input.requireEpochBlindToken !== existing.policy?.blindCommitment?.requireEpochBlindToken
             ) {
               throw new Error("room reconfiguration unauthorized: unsigned requireEpochBlindToken override rejected");
             }
-            if (typeof core.requireQuorumOnEpochAdvance === "boolean") {
-              signedRequireQuorumOnEpochAdvance = core.requireQuorumOnEpochAdvance;
+            if (typeof core["requireQuorumOnEpochAdvance"] === "boolean") {
+              signedRequireQuorumOnEpochAdvance = core["requireQuorumOnEpochAdvance"];
             } else if (
               input.requireQuorumOnEpochAdvance !== undefined &&
               input.requireQuorumOnEpochAdvance !== existing.policy?.blindCommitment?.requireQuorumOnEpochAdvance
@@ -1353,50 +1467,50 @@ export class BlindRoomStore {
               throw new Error("room reconfiguration unauthorized: unsigned requireQuorumOnEpochAdvance override rejected");
             }
             if (
-              typeof core.maxPayloadBytes === "number" &&
-              Number.isInteger(core.maxPayloadBytes) &&
-              core.maxPayloadBytes > 0
+              typeof core["maxPayloadBytes"] === "number" &&
+              Number.isInteger(core["maxPayloadBytes"]) &&
+              core["maxPayloadBytes"] > 0
             ) {
-              signedMaxPayloadBytes = core.maxPayloadBytes;
+              signedMaxPayloadBytes = core["maxPayloadBytes"];
             } else if (
               input.maxPayloadBytes !== undefined &&
               input.maxPayloadBytes !== existing.policy?.blindCommitment?.maxPayloadBytes
             ) {
               throw new Error("room reconfiguration unauthorized: unsigned maxPayloadBytes override rejected");
             }
-            if (core.snapshotPolicy && typeof core.snapshotPolicy === "object" && !Array.isArray(core.snapshotPolicy)) {
-              signedSnapshotPolicy = core.snapshotPolicy as Partial<SnapshotPolicyConfig>;
+            if (core["snapshotPolicy"] && typeof core["snapshotPolicy"] === "object" && !Array.isArray(core["snapshotPolicy"])) {
+              signedSnapshotPolicy = core["snapshotPolicy"] as Partial<SnapshotPolicyConfig>;
             } else if (input.snapshotPolicy !== undefined) {
               throw new Error("room reconfiguration unauthorized: unsigned snapshotPolicy override rejected");
             }
-            if (core.replacePolicy === true) {
+            if (core["replacePolicy"] === true) {
               signedReplacePolicy = true;
             } else if (input.replacePolicy === true) {
               throw new Error("room reconfiguration unauthorized: unsigned replacePolicy override rejected");
             }
           } else {
             signedEpoch = nextEp;
-            if (typeof core.writeTokenKeyHex === "string") {
-              if (!HEX_64.test(core.writeTokenKeyHex) || isAllZero(hexToBytes(core.writeTokenKeyHex))) {
+            if (typeof core["writeTokenKeyHex"] === "string") {
+              if (!HEX_64.test(core["writeTokenKeyHex"]) || isAllZero(hexToBytes(core["writeTokenKeyHex"]))) {
                 throw new Error("room reconfiguration unauthorized: invalid signed writeTokenKeyHex");
               }
-              if (signedWriteTokenKeyHex !== undefined && signedWriteTokenKeyHex !== core.writeTokenKeyHex) {
+              if (signedWriteTokenKeyHex !== undefined && signedWriteTokenKeyHex !== core["writeTokenKeyHex"]) {
                 throw new Error("room reconfiguration unauthorized: writeTokenKeyHex disagrees with signed envelope");
               }
-              signedWriteTokenKeyHex = core.writeTokenKeyHex;
+              signedWriteTokenKeyHex = core["writeTokenKeyHex"];
             }
-            if (typeof core.epochAuthKeyHex === "string" && HEX_64.test(core.epochAuthKeyHex)) {
-              signedEpochAuthKeyHex = core.epochAuthKeyHex;
+            if (typeof core["epochAuthKeyHex"] === "string" && HEX_64.test(core["epochAuthKeyHex"])) {
+              signedEpochAuthKeyHex = core["epochAuthKeyHex"];
             }
-            if (core.quorumPolicy !== undefined) {
-              const parsedQuorum = normalizeQuorumPolicyFromEnvelope(core.quorumPolicy);
+            if (core["quorumPolicy"] !== undefined) {
+              const parsedQuorum = normalizeQuorumPolicyFromEnvelope(core["quorumPolicy"]);
               if (parsedQuorum === null) {
                 throw new Error("room reconfiguration unauthorized: invalid signed quorumPolicy");
               }
               signedQuorumPolicy = parsedQuorum;
             }
-            if (typeof core.stateRootHex === "string" && HEX_64.test(core.stateRootHex)) {
-              signedStateRoot = hexToBytes(core.stateRootHex);
+            if (typeof core["stateRootHex"] === "string" && HEX_64.test(core["stateRootHex"])) {
+              signedStateRoot = hexToBytes(core["stateRootHex"]);
             }
           }
         } else if (input.isOperatorAdmin !== true) {
@@ -1636,20 +1750,20 @@ export class BlindRoomStore {
       return { ok: false, failure: "invalid-proof", reason: verified.reason };
     }
     const core = verified.core;
-    if (core.roomId !== meta.roomIdHex) {
+    if (core["roomId"] !== meta.roomIdHex) {
       return { ok: false, failure: "invalid-proof", reason: "epoch transition roomId mismatch" };
     }
-    if (core.prevEpoch !== meta.epoch || core.nextEpoch !== meta.epoch + 1) {
+    if (core["prevEpoch"] !== meta.epoch || core["nextEpoch"] !== meta.epoch + 1) {
       return {
         ok: false,
         failure: "epoch-mismatch",
         reason: `epoch transition must advance strictly from ${meta.epoch} to ${meta.epoch + 1}`,
       };
     }
-    if (input.prevEpoch !== undefined && input.prevEpoch !== core.prevEpoch) {
+    if (input.prevEpoch !== undefined && input.prevEpoch !== core["prevEpoch"]) {
       return { ok: false, failure: "epoch-mismatch", reason: "prevEpoch disagrees with signed envelope" };
     }
-    if (input.nextEpoch !== undefined && input.nextEpoch !== core.nextEpoch) {
+    if (input.nextEpoch !== undefined && input.nextEpoch !== core["nextEpoch"]) {
       return { ok: false, failure: "epoch-mismatch", reason: "nextEpoch disagrees with signed envelope" };
     }
     // P0-01: Public epoch-transition envelopes MUST commit `nextWriteTokenKeyHash`
@@ -1670,7 +1784,7 @@ export class BlindRoomStore {
     if (!replayCheck.ok) {
       return { ok: false, failure: "invalid-proof", reason: replayCheck.reason };
     }
-    const rawHash = typeof core.nextWriteTokenKeyHash === "string" ? core.nextWriteTokenKeyHash : null;
+    const rawHash = typeof core["nextWriteTokenKeyHash"] === "string" ? core["nextWriteTokenKeyHash"] : null;
     const hashMatch = rawHash !== null ? SHA256_PREF_RE.exec(rawHash) : null;
     if (hashMatch === null || hashMatch[1] === ZERO_KEY_SHA256_HEX) {
       return {
@@ -1698,11 +1812,11 @@ export class BlindRoomStore {
     // P0-02: Require payloadCid / keyBundleCid / epochAuthKeyHex to be bound inside
     // verified.core — NO unsigned HTTP body fallbacks!
     let normalizedPayloadCid: string | undefined;
-    if (core.payloadCid !== undefined) {
-      if (typeof core.payloadCid !== "string") {
+    if (core["payloadCid"] !== undefined) {
+      if (typeof core["payloadCid"] !== "string") {
         return { ok: false, failure: "invalid-proof", reason: "invalid payloadCid in epoch transition envelope" };
       }
-      const c = normalizeCidString(core.payloadCid);
+      const c = normalizeCidString(core["payloadCid"]);
       if (c === null) {
         return { ok: false, failure: "invalid-proof", reason: "malformed payloadCid in epoch transition envelope" };
       }
@@ -1718,11 +1832,11 @@ export class BlindRoomStore {
       }
     }
     let normalizedKeyBundleCid: string | undefined;
-    if (core.keyBundleCid !== undefined) {
-      if (typeof core.keyBundleCid !== "string") {
+    if (core["keyBundleCid"] !== undefined) {
+      if (typeof core["keyBundleCid"] !== "string") {
         return { ok: false, failure: "invalid-proof", reason: "invalid keyBundleCid in epoch transition envelope" };
       }
-      const c = normalizeCidString(core.keyBundleCid);
+      const c = normalizeCidString(core["keyBundleCid"]);
       if (c === null) {
         return { ok: false, failure: "invalid-proof", reason: "malformed keyBundleCid in epoch transition envelope" };
       }
@@ -1738,7 +1852,7 @@ export class BlindRoomStore {
       }
     }
     let nextPolicy = meta.policy;
-    const rawNextQuorum = core.nextQuorumPolicy ?? core.quorumPolicy;
+    const rawNextQuorum = core["nextQuorumPolicy"] ?? core["quorumPolicy"];
     if (rawNextQuorum !== undefined) {
       const normalized = normalizeQuorumPolicyFromEnvelope(rawNextQuorum);
       if (normalized === null) {
@@ -1752,10 +1866,10 @@ export class BlindRoomStore {
     }
     let nextEpochAuthKeyHex = meta.epochAuthKeyHex;
     const rawSignedEak =
-      typeof core.nextEpochAuthKeyHex === "string"
-        ? core.nextEpochAuthKeyHex
-        : typeof core.epochAuthKeyHex === "string"
-          ? core.epochAuthKeyHex
+      typeof core["nextEpochAuthKeyHex"] === "string"
+        ? core["nextEpochAuthKeyHex"]
+        : typeof core["epochAuthKeyHex"] === "string"
+          ? core["epochAuthKeyHex"]
           : undefined;
     if (rawSignedEak !== undefined) {
       if (!HEX_64.test(rawSignedEak)) {
@@ -1973,20 +2087,20 @@ export class BlindRoomStore {
           return { ok: false, failure: "invalid-proof", reason: verified.reason };
         }
         const core = verified.core;
-        if (core.roomId !== meta.roomIdHex) {
+        if (core["roomId"] !== meta.roomIdHex) {
           return { ok: false, failure: "invalid-proof", reason: "epoch transition roomId mismatch" };
         }
-        if (core.prevEpoch !== meta.epoch || core.nextEpoch !== input.epoch) {
+        if (core["prevEpoch"] !== meta.epoch || core["nextEpoch"] !== input.epoch) {
           return { ok: false, failure: "invalid-proof", reason: "epoch transition prevEpoch/nextEpoch mismatch" };
         }
-        if (core.payloadCid !== undefined) {
-          const expectedCid = String(core.payloadCid).replace(/^cid:sha256:/, "");
+        if (core["payloadCid"] !== undefined) {
+          const expectedCid = String(core["payloadCid"]).replace(/^cid:sha256:/, "");
           if (expectedCid !== payloadCidHex) {
             return { ok: false, failure: "invalid-proof", reason: "epoch transition payloadCid mismatch" };
           }
         }
-        if (Array.isArray(core.parentHashes)) {
-          const coreParents = core.parentHashes
+        if (Array.isArray(core["parentHashes"])) {
+          const coreParents = core["parentHashes"]
             .map((h) => String(h).replace(/^sha256:/, ""))
             .sort();
           if (!sameSortedStrings(coreParents, incomingSortedParents)) {
@@ -2009,7 +2123,7 @@ export class BlindRoomStore {
         if (!replayCheck.ok) {
           return { ok: false, failure: "invalid-proof", reason: replayCheck.reason };
         }
-        if (core.nextWriteTokenKeyHash !== undefined) {
+        if (core["nextWriteTokenKeyHash"] !== undefined) {
           return {
             ok: false,
             failure: "epoch-mismatch",
@@ -2024,15 +2138,15 @@ export class BlindRoomStore {
           };
         }
         const rawNextEak =
-          typeof core.nextEpochAuthKeyHex === "string"
-            ? core.nextEpochAuthKeyHex
-            : typeof core.epochAuthKeyHex === "string"
-              ? core.epochAuthKeyHex
+          typeof core["nextEpochAuthKeyHex"] === "string"
+            ? core["nextEpochAuthKeyHex"]
+            : typeof core["epochAuthKeyHex"] === "string"
+              ? core["epochAuthKeyHex"]
               : null;
         if (rawNextEak !== null && HEX_64.test(rawNextEak)) {
           nextEpochAuthKeyHex = rawNextEak;
         }
-        const rawNextQuorum = core.nextQuorumPolicy ?? core.quorumPolicy;
+        const rawNextQuorum = core["nextQuorumPolicy"] ?? core["quorumPolicy"];
         if (rawNextQuorum !== undefined) {
           const normalized = normalizeQuorumPolicyFromEnvelope(rawNextQuorum);
           if (normalized === null) {
@@ -2078,14 +2192,14 @@ export class BlindRoomStore {
         if (!verified.ok) {
           return { ok: false, failure: "invalid-proof", reason: verified.reason };
         }
-        if (verified.core.roomId !== undefined && verified.core.roomId !== meta.roomIdHex) {
+        if (verified.core["roomId"] !== undefined && verified.core["roomId"] !== meta.roomIdHex) {
           return { ok: false, failure: "invalid-proof", reason: "envelope roomId mismatch" };
         }
-        if (verified.core.epoch !== undefined && verified.core.epoch !== input.epoch) {
+        if (verified.core["epoch"] !== undefined && verified.core["epoch"] !== input.epoch) {
           return { ok: false, failure: "invalid-proof", reason: "envelope epoch mismatch" };
         }
-        if (verified.core.payloadCid !== undefined) {
-          const expectedCid = String(verified.core.payloadCid).replace(/^cid:sha256:/, "");
+        if (verified.core["payloadCid"] !== undefined) {
+          const expectedCid = String(verified.core["payloadCid"]).replace(/^cid:sha256:/, "");
           if (expectedCid !== payloadCidHex) {
             return { ok: false, failure: "invalid-proof", reason: "envelope payloadCid mismatch" };
           }
@@ -2144,13 +2258,13 @@ export class BlindRoomStore {
     const blobRecord = await this.storage.putBlock(input.encryptedEvent, {
       kind: "blind-room-event",
     });
-    const blobCid = String(blobRecord.cid);
+    const blobCid = String(blobRecord["cid"]);
     let envelopeBlobCid: string | undefined;
     if (input.pactiumEnvelopeJson !== undefined) {
       const envRec = await this.storage.putBlock(input.pactiumEnvelopeJson, {
         kind: "blind-room-envelope",
       });
-      envelopeBlobCid = String(envRec.cid);
+      envelopeBlobCid = String(envRec["cid"]);
     }
 
     const updatedHeads = meta.headHashesHex.filter((h) => !parentSet.has(h));
@@ -2280,6 +2394,7 @@ export class BlindRoomStore {
     if (!proofObj || typeof proofObj !== "object" || Array.isArray(proofObj)) {
       return { ok: false, failure: "invalid-proof", reason: "snapshot proof must be a JSON object" };
     }
+    if (hasForbiddenPublicEnvelopeKey(proofObj)) return { ok: false, failure: "invalid-proof", reason: "forbidden private key field" };
     const rec = proofObj as Record<string, unknown>;
 
     const shouldPrune = meta.policy?.snapshotPolicy.pruneIntermediateDeltas ?? true;
@@ -2300,30 +2415,32 @@ export class BlindRoomStore {
     const coveredPayloadCids = new Set<string>();
     let headerEnvelope: unknown = undefined;
     let signedCompactedAnchors: string[] | null = null;
-    const isPactiumSnapshotProof = rec.kind === "pactium.snapshot-proof";
+    const deltas = rec["deltas"];
+    const fullProof = validSnapshotProof(rec) && validSnapshotDeltas(deltas)
+      && rec.checkpoint.deltaCount === deltas.length ? { proof: rec, deltas } : null;
+    if (rec["kind"] === "pactium.snapshot-proof" && !fullProof) {
+      return { ok: false, failure: "invalid-proof", reason: "invalid snapshot proof or deltas" };
+    }
 
     // R4-P0-05: Perform ALL read-only proof verification BEFORE writing any
     // blobs, calling `pactium.commitSnapshot()`, or mutating room metadata.
-    if (isPactiumSnapshotProof) {
-      const cp = rec.checkpoint as Record<string, unknown> | undefined;
+    if (fullProof) {
+      const cp = rec["checkpoint"] as Record<string, unknown> | undefined;
       if (!cp || typeof cp !== "object" || Array.isArray(cp)) {
         return { ok: false, failure: "invalid-proof", reason: "missing snapshot proof checkpoint" };
       }
       if (
-        cp.epoch !== input.epoch ||
-        cp.prevStateRoot !== `sha256:${bytesToHex(input.prevStateRoot)}` ||
-        cp.deltaMerkleRoot !== `sha256:${bytesToHex(input.deltaMerkleRoot)}` ||
-        cp.nextStateRoot !== `sha256:${bytesToHex(input.nextStateRoot)}` ||
-        cp.snapshotCid !== `cid:sha256:${bytesToHex(input.snapshotCid)}`
+        cp["epoch"] !== input.epoch ||
+        cp["prevStateRoot"] !== `sha256:${bytesToHex(input.prevStateRoot)}` ||
+        cp["deltaMerkleRoot"] !== `sha256:${bytesToHex(input.deltaMerkleRoot)}` ||
+        cp["nextStateRoot"] !== `sha256:${bytesToHex(input.nextStateRoot)}` ||
+        cp["snapshotCid"] !== `cid:sha256:${bytesToHex(input.snapshotCid)}`
       ) {
         return { ok: false, failure: "invalid-proof", reason: "snapshot proof checkpoint disagrees with frame fields" };
       }
-      if (!Array.isArray(rec.deltas)) {
-        return { ok: false, failure: "invalid-proof", reason: "full pactium snapshot-proof requires deltas array before pruning" };
-      }
       const policy = meta.policy ?? defaultPolicy(meta.roomIdHex);
       const windowPrepared = prepareChronologicalSnapshotPolicy(
-        rec as unknown as SnapshotProof,
+        fullProof.proof,
         policy,
       );
       if (!windowPrepared.ok) {
@@ -2334,11 +2451,11 @@ export class BlindRoomStore {
         };
       }
       const preVerify = verifySnapshotProof(
-        rec as unknown as SnapshotProof,
+        fullProof.proof,
         windowPrepared.policy,
         {
           expectedPrevStateRoot: `sha256:${meta.stateRootHex}`,
-          deltas: rec.deltas as readonly SnapshotDeltaEntry[],
+          deltas: fullProof.deltas,
         },
       );
       if (!preVerify.ok) {
@@ -2348,18 +2465,15 @@ export class BlindRoomStore {
           reason: preVerify.failures.map((f) => f.code).join(", ") || "pactium snapshot proof rejected",
         };
       }
-      for (const d of rec.deltas) {
-        if (d && typeof d === "object" && typeof (d as Record<string, unknown>).payloadCid === "string") {
-          const rawCid = String((d as Record<string, unknown>).payloadCid).replace(/^cid:sha256:/, "");
-          if (HEX_64.test(rawCid)) coveredPayloadCids.add(rawCid);
-        }
+      for (const d of fullProof.deltas) {
+        coveredPayloadCids.add(d.payloadCid.slice(11));
       }
     } else {
       // Binary SnapshotConsistencyProof verification
-      const pPrev = parseByteArray32(rec.prevStateRoot);
-      const pDelta = parseByteArray32(rec.deltaMerkleRoot);
-      const pNext = parseByteArray32(rec.nextStateRoot);
-      const pCid = parseByteArray32(rec.snapshotCid);
+      const pPrev = parseByteArray32(rec["prevStateRoot"]);
+      const pDelta = parseByteArray32(rec["deltaMerkleRoot"]);
+      const pNext = parseByteArray32(rec["nextStateRoot"]);
+      const pCid = parseByteArray32(rec["snapshotCid"]);
       if (!pPrev || !pDelta || !pNext || !pCid) {
         return { ok: false, failure: "invalid-proof", reason: "malformed snapshot proof roots" };
       }
@@ -2371,11 +2485,11 @@ export class BlindRoomStore {
       ) {
         return { ok: false, failure: "invalid-proof", reason: "snapshot proof roots disagree with frame fields" };
       }
-      if (!Array.isArray(rec.deltaCids)) {
+      if (!Array.isArray(rec["deltaCids"])) {
         return { ok: false, failure: "invalid-proof", reason: "missing deltaCids array" };
       }
       const deltaCids: Uint8Array[] = [];
-      for (const item of rec.deltaCids) {
+      for (const item of rec["deltaCids"]) {
         const cid = parseByteArray32(item);
         if (!cid) return { ok: false, failure: "invalid-proof", reason: "invalid deltaCid entry" };
         deltaCids.push(cid);
@@ -2395,8 +2509,8 @@ export class BlindRoomStore {
       }
 
       const requireSig = meta.policy?.snapshotPolicy.requireQuorumSignature ?? false;
-      if (rec.envelope !== null && rec.envelope !== undefined) {
-        const envBytes = utf8Encode(JSON.stringify(rec.envelope));
+      if (rec["envelope"] !== null && rec["envelope"] !== undefined) {
+        const envBytes = utf8Encode(JSON.stringify(rec["envelope"]));
         const verified = verifyWrappedOrFlatEnvelope(
           envBytes,
           meta.policy?.quorumPolicy ?? null,
@@ -2410,10 +2524,10 @@ export class BlindRoomStore {
         const expectedNextHex = bytesToHex(input.nextStateRoot);
         const expectedCidHex = bytesToHex(input.snapshotCid);
         if (
-          verified.core.prevStateRoot !== expectedPrevHex ||
-          verified.core.deltaMerkleRoot !== expectedDeltaHex ||
-          verified.core.nextStateRoot !== expectedNextHex ||
-          verified.core.snapshotCid !== expectedCidHex
+          verified.core["prevStateRoot"] !== expectedPrevHex ||
+          verified.core["deltaMerkleRoot"] !== expectedDeltaHex ||
+          verified.core["nextStateRoot"] !== expectedNextHex ||
+          verified.core["snapshotCid"] !== expectedCidHex
         ) {
           return { ok: false, failure: "invalid-proof", reason: "snapshot envelope core mismatches proof roots" };
         }
@@ -2424,7 +2538,7 @@ export class BlindRoomStore {
         if (parsedAnchors.hasField) {
           signedCompactedAnchors = parsedAnchors.anchors;
         }
-        headerEnvelope = rec.envelope;
+        headerEnvelope = rec["envelope"];
       } else if (requireSig) {
         return { ok: false, failure: "invalid-proof", reason: "snapshot quorum signature required by policy" };
       }
@@ -2457,11 +2571,11 @@ export class BlindRoomStore {
         prunedEventIndices.push(idx);
         reclaimedTrackedBytes +=
           idx.blobByteLength ??
-          Number((await this.storage.getBlock(idx.blobCid))?.byteLength ?? 0);
+          Number((await this.storage.getBlock(idx.blobCid))?.["byteLength"] ?? 0);
         if (idx.envelopeBlobCid !== undefined) {
           reclaimedTrackedBytes +=
             idx.envelopeByteLength ??
-            Number((await this.storage.getBlock(idx.envelopeBlobCid))?.byteLength ?? 0);
+            Number((await this.storage.getBlock(idx.envelopeBlobCid))?.["byteLength"] ?? 0);
         }
         toDeleteEventKeys.push({ key, seq: idx.deliverySequence });
       } else {
@@ -2563,14 +2677,14 @@ export class BlindRoomStore {
       const enriched: Record<string, unknown> = { ...rec };
       const sortedAnchors = attestedAnchorsFromChain(chainSlice, quorumPolicy);
       if (chainSlice.length > 1) {
-        enriched.headerChain = chainSlice;
+        enriched["headerChain"] = chainSlice;
       } else {
-        delete enriched.headerChain;
+        delete enriched["headerChain"];
       }
       if (sortedAnchors.length > 0) {
-        enriched.compactedParentHashes = sortedAnchors;
+        enriched["compactedParentHashes"] = sortedAnchors;
       } else {
-        delete enriched.compactedParentHashes;
+        delete enriched["compactedParentHashes"];
       }
       return utf8Encode(JSON.stringify(enriched));
     };
@@ -2591,10 +2705,10 @@ export class BlindRoomStore {
 
     // R4-P0-05: Only commit Pactium state and persist blobs AFTER full proof
     // verification, enrichment, and 1 MiB size preflight succeed.
-    if (isPactiumSnapshotProof) {
+    if (fullProof) {
       const res = await this.pactiumFor(meta).commitSnapshot({
-        proof: rec as unknown as SnapshotProof,
-        deltas: rec.deltas as readonly SnapshotDeltaEntry[],
+        proof: fullProof.proof,
+        deltas: fullProof.deltas,
         expectedPrevStateRoot: `sha256:${meta.stateRootHex}`,
       });
       if (!res.ok) {
@@ -2612,8 +2726,8 @@ export class BlindRoomStore {
     const proofBlob = await this.storage.putBlock(input.pactiumProofJson, {
       kind: "blind-room-snapshot-proof",
     });
-    const snapBlobCid = String(snapBlob.cid);
-    const proofBlobCid = String(proofBlob.cid);
+    const snapBlobCid = String(snapBlob["cid"]);
+    const proofBlobCid = String(proofBlob["cid"]);
 
     const snapIndex: PersistedSnapshotIndex = {
       epoch: input.epoch,
@@ -2632,12 +2746,12 @@ export class BlindRoomStore {
       if (prevSnapIndex.blobCid !== snapIndex.blobCid) {
         reclaimedTrackedBytes +=
           prevSnapIndex.blobByteLength ??
-          Number((await this.storage.getBlock(prevSnapIndex.blobCid))?.byteLength ?? 0);
+          Number((await this.storage.getBlock(prevSnapIndex.blobCid))?.["byteLength"] ?? 0);
       }
       if (prevSnapIndex.proofBlobCid !== snapIndex.proofBlobCid) {
         reclaimedTrackedBytes +=
           prevSnapIndex.proofByteLength ??
-          Number((await this.storage.getBlock(prevSnapIndex.proofBlobCid))?.byteLength ?? 0);
+          Number((await this.storage.getBlock(prevSnapIndex.proofBlobCid))?.["byteLength"] ?? 0);
       }
     }
 
@@ -2759,7 +2873,8 @@ export class BlindRoomStore {
         const headerChain = await this.getSnapshotHeaderChain();
         const trimmedChain = headerChain.slice(-MAX_SNAPSHOT_HEADER_CHAIN);
         const compactedParentHashes = attestedAnchorsFromChain(trimmedChain, quorumPolicy);
-        const parsedProof = JSON.parse(utf8Decode(proofBlock.bytes)) as Record<string, unknown>;
+        const parsedProof: unknown = JSON.parse(utf8Decode(proofBlock.bytes));
+        assertPublicRecord(parsedProof);
         if (!parsedProof || typeof parsedProof !== "object" || Array.isArray(parsedProof)) {
           throw new Error("corrupt snapshot proof JSON during sync enrichment");
         }
@@ -2776,15 +2891,15 @@ export class BlindRoomStore {
           let activeChain = trimmedChain;
           const applyChain = (slice: readonly SnapshotTransitionHeaderRecord[]): Uint8Array => {
             if (slice.length > 1) {
-              enriched.headerChain = slice;
+              enriched["headerChain"] = slice;
             } else {
-              delete enriched.headerChain;
+              delete enriched["headerChain"];
             }
             const anchors = attestedAnchorsFromChain(slice, quorumPolicy);
             if (anchors.length > 0) {
-              enriched.compactedParentHashes = anchors;
+              enriched["compactedParentHashes"] = anchors;
             } else {
-              delete enriched.compactedParentHashes;
+              delete enriched["compactedParentHashes"];
             }
             return utf8Encode(JSON.stringify(enriched));
           };
@@ -2997,6 +3112,10 @@ export class BlindRoomStore {
       const envBlob = idx.envelopeBlobCid
         ? await this.storage.getBlock(idx.envelopeBlobCid)
         : null;
+      if (idx.envelopeBlobCid) {
+        if (!envBlob?.bytes) throw new Error("missing stored event envelope");
+        assertPublicRecord(JSON.parse(utf8Decode(envBlob.bytes)));
+      }
       events.push({
         deliverySequence: idx.deliverySequence,
         eventHash: hexToBytes(idx.eventHashHex),
@@ -3044,6 +3163,7 @@ export class BlindRoomStore {
         failures: [{ protocol: "pactium.v1", layer: "blind-room", code: "room_unavailable", severity: "error" }],
       };
     }
+    if (!validBlindCommit(input.commit)) throw new Error("invalid public commit");
     const actualCid = cidForBytes(input.ciphertext);
     if (actualCid !== input.commit.payloadCid || input.ciphertext.byteLength !== input.commit.payloadBytes) {
       return {
@@ -3064,6 +3184,7 @@ export class BlindRoomStore {
     const pactium = this.pactiumFor(meta);
     const existingCommit = await pactium.getDagCommit(meta.roomIdHex, input.commit.commitHash);
     if (existingCommit !== null) {
+      assertPublicRecord(existingCommit);
       // Idempotent duplicate commit: never inflate trackedBlobBytes (Astra A-P1-23).
       const heads = await pactium.getDagHeads(meta.roomIdHex);
       return { ok: true, commit: existingCommit, heads, failures: [] };
@@ -3116,6 +3237,9 @@ export class BlindRoomStore {
         prunedCommitHashes: [],
         failures: [{ protocol: "pactium.v1", layer: "blind-room", code: "room_unavailable", severity: "error" }],
       };
+    }
+    if (!validSnapshotProof(input.proof) || (input.deltas !== undefined && (!validSnapshotDeltas(input.deltas) || input.deltas.length !== input.proof.checkpoint.deltaCount))) {
+      return { ok: false, prunedCommitHashes: [], failures: [{ protocol: "pactium.v1", layer: "snapshot", code: "invalid_snapshot", severity: "error" }] };
     }
     const actualCid = cidForBytes(input.snapshotCiphertext);
     if (
@@ -3223,7 +3347,7 @@ export class BlindRoomStore {
       this.storage.collectGarbage
     ) {
       const remainingCommits = await pactium.listDagCommits(meta.roomIdHex);
-      const retainCids = new Set<string>([String(snapBlock.cid)]);
+      const retainCids = new Set<string>([String(snapBlock["cid"])]);
       for (const c of remainingCommits) retainCids.add(c.payloadCid);
       await this.storage.collectGarbage({
         roots: [...retainCids],
@@ -3263,6 +3387,9 @@ export class BlindRoomStore {
   async getBlob(cid: string): Promise<Uint8Array | null> {
     await this.ensureStorage();
     const block = await this.storage.getBlock(cid);
+    if (block?.bytes && (block["kind"] === "blind-room-snapshot-proof" || block["kind"] === "blind-room-envelope")) {
+      assertPublicRecord(JSON.parse(utf8Decode(block.bytes)));
+    }
     return block?.bytes ?? null;
   }
 
@@ -3284,7 +3411,7 @@ export class BlindRoomStore {
     const out: BlindCommit[] = [];
     for (const hash of heads) {
       const commit = await pactium.getDagCommit(meta.roomIdHex, hash);
-      if (commit !== null) out.push(commit);
+      if (commit !== null) { assertPublicRecord(commit); out.push(commit); }
     }
     return out;
   }
@@ -3299,13 +3426,20 @@ export class BlindRoomStore {
   async listPactiumCommits(): Promise<readonly BlindCommit[]> {
     const meta = await this.loadMeta();
     if (meta === null) return [];
-    return this.pactiumFor(meta).listDagCommits(meta.roomIdHex);
+    const commits = await this.pactiumFor(meta).listDagCommits(meta.roomIdHex);
+    commits.forEach(assertPublicRecord);
+    return commits;
   }
 
   async getLatestPactiumSnapshot(): Promise<SnapshotProof | null> {
     const meta = await this.loadMeta();
     if (meta === null) return null;
-    return this.pactiumFor(meta).getLatestSnapshot(meta.roomIdHex);
+    const proof = await this.pactiumFor(meta).getLatestSnapshot(meta.roomIdHex);
+    if (proof !== null) {
+      assertPublicRecord(proof);
+      if (!validSnapshotProof(proof)) throw new Error("invalid stored snapshot proof");
+    }
+    return proof;
   }
 
   async getPolicy(): Promise<ProofPolicyConfig | null> {

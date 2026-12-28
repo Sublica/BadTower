@@ -582,6 +582,32 @@ describe("sequence allocation", () => {
   });
 });
 
+describe("batch preflight", () => {
+  it("rejects sparse or undefined submitBatch entries atomically without advancing alloc or metering", () => {
+    const calls: Calls = [];
+    const { sql, store } = fixture(1_000_000_000, calls);
+    expect(store.reserve(subject(), live(), "native")).toBe("bound");
+    expect(store.submit(handle(), bytes(16))).toEqual({ outcome: "accepted" });
+    const allocBefore = sql.allocNext;
+    const meterWritesBefore = calls.filter(([name]) => name === "rowsWritten").length;
+
+    const sparse: Array<{ handle: Uint8Array; body: Uint8Array }> = [];
+    sparse[0] = { handle: handle(), body: bytes(10) };
+    sparse[2] = { handle: handle(), body: bytes(12) };
+    expect(() => store.submitBatch(sparse)).toThrow(TypeError);
+    expect(store.claim([], 16)).toHaveLength(1);
+    expect(sql.allocNext).toBe(allocBefore);
+    expect(calls.filter(([name]) => name === "rowsWritten")).toHaveLength(meterWritesBefore);
+
+    const singleUndefined: Array<{ handle: Uint8Array; body: Uint8Array }> = [];
+    singleUndefined.length = 1;
+    expect(() => store.submitBatch(singleUndefined)).toThrow(TypeError);
+    expect(store.claim([], 16)).toHaveLength(1);
+    expect(sql.allocNext).toBe(allocBefore);
+    expect(calls.filter(([name]) => name === "rowsWritten")).toHaveLength(meterWritesBefore);
+  });
+});
+
 describe("revocation", () => {
   it("revoke on a never-bound mailbox skips packet counting and persists the tombstone", async () => {
     const calls: Calls = [];
