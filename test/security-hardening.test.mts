@@ -15,14 +15,15 @@ import {
   encodeStandardBase64,
   type SnapshotProof,
 } from "pactium";
-import { createMemoryStoragePort } from "pactium/storage/memory";
 import {
   BlindRoomStore,
   ENVELOPE_DOMAIN_EPOCH_TRANSITION,
   SlidingBurstLimiter,
+  createMemoryStoragePort,
   prepareChronologicalSnapshotPolicy,
   resolveClientIp,
 } from "@badtower/station-core";
+import { createNodeSqliteStoragePort } from "@badtower/station-core/node-sqlite";
 import {
   CordinaryMailbox,
   SUBPROTOCOL,
@@ -369,6 +370,65 @@ describe("BadTower core security hardening & convergence regressions", () => {
       expect(out.includes(stationVal)).toBe(false);
       expect(out.includes(metricsVal)).toBe(false);
     } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rolls back memory storage blocks and objects when withWriteLock throws", async () => {
+    const port = createMemoryStoragePort();
+    await port.initialize();
+    await port.putProtocolObject("scope", "k", { v: 1 });
+    const baseBlock = await port.putBlock(utf8Encode("base"), { kind: "test" });
+
+    let tempCid = "";
+    await expect(
+      port.withWriteLock!(async () => {
+        await port.putProtocolObject("scope", "k", { v: 2 });
+        await port.putProtocolObject("scope", "temp", { v: 99 });
+        const tempBlock = await port.putBlock(utf8Encode("temp"), { kind: "test" });
+        tempCid = String(tempBlock["cid"]);
+        throw new Error("abort tx");
+      }),
+    ).rejects.toThrow("abort tx");
+
+    expect(await port.getProtocolObject("scope", "k")).toEqual({ v: 1 });
+    expect(await port.getProtocolObject("scope", "temp")).toBeNull();
+    expect(await port.hasBlock(String(baseBlock["cid"]))).toBe(true);
+    expect(await port.hasBlock(tempCid)).toBe(false);
+  });
+
+  it("serializes external node-sqlite reads and writes behind an active aborting transaction", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bt-sqlite-iso-"));
+    const port = createNodeSqliteStoragePort({ dataDir: dir });
+    try {
+      await port.initialize();
+      await port.putProtocolObject("iso", "shared", "initial");
+
+      let releaseTx!: () => void;
+      const txEntered = new Promise<void>((resolve) => {
+        void port
+          .withWriteLock!(async () => {
+            await port.putProtocolObject("iso", "shared", "dirty");
+            resolve();
+            await new Promise<void>((r) => {
+              releaseTx = r;
+            });
+            throw new Error("rollback tx");
+          })
+          .catch(() => {});
+      });
+
+      await txEntered;
+      const externalReadPromise = port.getProtocolObject("iso", "shared");
+      const externalWritePromise = port.putProtocolObject("iso", "independent", "committed");
+      releaseTx();
+
+      expect(await externalReadPromise).toBe("initial");
+      await externalWritePromise;
+      expect(await port.getProtocolObject("iso", "shared")).toBe("initial");
+      expect(await port.getProtocolObject("iso", "independent")).toBe("committed");
+    } finally {
+      await port.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

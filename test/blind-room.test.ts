@@ -1,6 +1,6 @@
 /**
  * Multi-party `cordinary.room.v1` blind-room suite against the real composed
- * `BlindRoom` Durable Object (`pactium/storage/do-sqlite` in `workerd`):
+ * `BlindRoom` Durable Object (DO `SqlStorage` + pure zero-I/O `pactium` in `workerd`):
  *
  * - 3 participants (Alice, Bob, Carol) connect over hibernatable WebSockets
  *   (`GET /v1/rooms/<roomIdHex>`, `Sec-WebSocket-Protocol: cordinary.room.v1`)

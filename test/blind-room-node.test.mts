@@ -1,5 +1,5 @@
 /**
- * Node + `pactium/storage/node-sqlite` blind-room verification suite AND
+ * Node `node:sqlite` blind-room verification suite AND
  * cross-language `Pactium/vectors/v1/*.json` golden-vector conformance.
  *
  * Proves:
@@ -382,7 +382,7 @@ describe("Pactium v1 cross-language golden vectors", () => {
   });
 });
 
-describe("BlindRoomStore on pactium/storage/node-sqlite", () => {
+describe("BlindRoomStore on node:sqlite", () => {
   it("enforces blind tokens, 2-of-3 quorum snapshots, fork detection, and 0% plaintext leakage on disk", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "badtower-blindroom-node-"));
     const { store, sqlitePath } = createNodeSqliteBlindRoomStore({ dataDir: dir });

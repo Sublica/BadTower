@@ -81,6 +81,19 @@ export type {
   StoredBinaryRoomSnapshot,
 } from "./blind-room";
 export {
+  createDurableObjectSqliteStoragePort,
+  createMemoryStoragePort,
+} from "./blind-room-storage";
+export type {
+  BlindRoomStoragePort,
+  DurableObjectSqlCursor,
+  DurableObjectSqlStorageLike,
+  DurableObjectSqlValue,
+  DurableObjectSqliteStorageOptions,
+  DurableObjectSqliteStoragePort,
+  DurableObjectStorageLike,
+} from "./blind-room-storage";
+export {
   IN_FLIGHT_WINDOW,
   isStorageFull,
   MAX_PACKET_BYTES,

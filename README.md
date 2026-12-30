@@ -38,7 +38,7 @@ and deploys the Worker in one step.
 
 Or deploy with the button:
 
-[![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/LicoLand/BadTower.js)
+[![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Sublica/BadTower.js)
 
 The button flow requires both `BADTOWER_STATION_KEY` and
 `BADTOWER_METRICS_KEY` secrets (each a 32-byte base64url string —

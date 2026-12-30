@@ -25,7 +25,6 @@ import {
   constantTimeBytesEqual,
   createBlindCommit,
   createBlindCommitmentPolicy,
-  createPactium,
   decodeStrictStandardBase64,
   encodeStandardBase64,
   hexToBytes,
@@ -39,12 +38,9 @@ import {
   verifySnapshotProof,
   type BlindCommit,
   type DagConsistencyResult,
-  type DurableObjectStorageLike,
   type EligibleSigner,
   type LedgerInclusionProof,
-  type PactiumCore,
   type PactiumLedgerHead,
-  type PactiumStoragePort,
   type PactiumVerificationFailure,
   type ProofPolicyConfig,
   type QuorumPolicyConfig,
@@ -52,7 +48,12 @@ import {
   type SnapshotPolicyConfig,
   type SnapshotProof,
 } from "pactium";
-import { createDurableObjectSqliteStoragePort } from "pactium/storage/do-sqlite";
+import {
+  createBlindRoomPactiumTracker,
+  createDurableObjectSqliteStoragePort,
+  type BlindRoomPactiumTracker,
+  type BlindRoomStoragePort,
+} from "./blind-room-storage";
 import type { StoreMeter } from "./store";
 
 export const ROOM_ID_BYTES = 32;
@@ -295,7 +296,7 @@ interface PersistedRoomMeta {
 }
 
 export interface BlindRoomStoreOptions {
-  readonly storage: PactiumStoragePort;
+  readonly storage: BlindRoomStoragePort;
   readonly capacityBytes: () => number;
   readonly databaseBytes?: () => number;
   readonly meter?: StoreMeter;
@@ -1183,7 +1184,7 @@ function verifyWrappedOrFlatEnvelope(
 }
 
 export class BlindRoomStore {
-  private readonly storage: PactiumStoragePort;
+  private readonly storage: BlindRoomStoragePort;
   private readonly capacityBytesFn: () => number;
   private readonly databaseBytesFn: (() => number) | undefined;
   private readonly meter: StoreMeter | undefined;
@@ -1191,7 +1192,7 @@ export class BlindRoomStore {
   private readonly enforceReplayWindow: boolean;
   private readonly maxClockSkewMs: number;
   private readonly nowMsFn: () => number;
-  private pactiumInstance: PactiumCore | null = null;
+  private pactiumInstance: BlindRoomPactiumTracker | null = null;
   private pactiumPolicyId: string | null = null;
 
   constructor(options: BlindRoomStoreOptions) {
@@ -1273,10 +1274,10 @@ export class BlindRoomStore {
     return meta.trackedBlobBytes + additionalBytes <= cap;
   }
 
-  private pactiumFor(meta: PersistedRoomMeta): PactiumCore {
+  private pactiumFor(meta: PersistedRoomMeta): BlindRoomPactiumTracker {
     const policy = meta.policy ?? defaultPolicy(meta.roomIdHex);
     if (this.pactiumInstance === null || this.pactiumPolicyId !== policy.policyId) {
-      this.pactiumInstance = createPactium({ storage: this.storage, policy });
+      this.pactiumInstance = createBlindRoomPactiumTracker({ storage: this.storage, policy });
       this.pactiumPolicyId = policy.policyId;
     }
     return this.pactiumInstance;
@@ -1586,7 +1587,7 @@ export class BlindRoomStore {
       trackedBlobBytes: existing?.trackedBlobBytes ?? 0,
     };
     await this.saveMeta(nextMeta);
-    this.pactiumInstance = createPactium({ storage: this.storage, policy });
+    this.pactiumInstance = createBlindRoomPactiumTracker({ storage: this.storage, policy });
     this.pactiumPolicyId = policy.policyId;
     return this.info();
   }
@@ -1914,7 +1915,7 @@ export class BlindRoomStore {
     };
     await this.saveMeta(updatedMeta);
     if (nextPolicy !== null) {
-      this.pactiumInstance = createPactium({ storage: this.storage, policy: nextPolicy });
+      this.pactiumInstance = createBlindRoomPactiumTracker({ storage: this.storage, policy: nextPolicy });
       this.pactiumPolicyId = nextPolicy.policyId;
     }
     return { ok: true, info: await this.info(), transition };
@@ -2317,7 +2318,7 @@ export class BlindRoomStore {
     };
     await this.saveMeta(updatedMeta);
     if (nextPolicy !== null && nextPolicy !== meta.policy) {
-      this.pactiumInstance = createPactium({ storage: this.storage, policy: nextPolicy });
+      this.pactiumInstance = createBlindRoomPactiumTracker({ storage: this.storage, policy: nextPolicy });
       this.pactiumPolicyId = nextPolicy.policyId;
     }
 
@@ -3182,37 +3183,38 @@ export class BlindRoomStore {
       };
     }
     const pactium = this.pactiumFor(meta);
-    const existingCommit = await pactium.getDagCommit(meta.roomIdHex, input.commit.commitHash);
-    if (existingCommit !== null) {
-      assertPublicRecord(existingCommit);
-      // Idempotent duplicate commit: never inflate trackedBlobBytes (Astra A-P1-23).
-      const heads = await pactium.getDagHeads(meta.roomIdHex);
-      return { ok: true, commit: existingCommit, heads, failures: [] };
-    }
-    if (!this.checkCapacity(meta, input.ciphertext.byteLength)) {
-      return {
-        ok: false,
-        commit: input.commit,
-        heads: [],
-        failures: [{ protocol: "pactium.v1", layer: "blind-room", code: "room_capacity_exceeded", severity: "error" }],
-      };
-    }
-    // Persist ciphertext blob BEFORE committing Pactium DAG state (Astra A-P0-07).
-    await this.storage.putBlock(input.ciphertext, { kind: "blind-room-pactium-event" });
     const authKey = input.epochAuthKey ?? (meta.epochAuthKeyHex ? hexToBytes(meta.epochAuthKeyHex) : undefined);
+    // Validate commit inside the serialized write lock BEFORE persisting the
+    // ciphertext blob, and re-read/update room metadata inside that same lock
+    // to eliminate lost updates under concurrent appends.
     const res = await pactium.appendBlindCommit({
       commit: input.commit,
       ...(authKey !== undefined ? { epochAuthKey: authKey } : {}),
+      onBeforeCommit: async () => {
+        const freshMeta = await this.loadMeta();
+        if (freshMeta === null || !freshMeta.initialized || freshMeta.revoked) {
+          return [{ protocol: "pactium.v1", layer: "blind-room", code: "room_unavailable", severity: "error" }];
+        }
+        if (!this.checkCapacity(freshMeta, input.ciphertext.byteLength)) {
+          return [{ protocol: "pactium.v1", layer: "blind-room", code: "room_capacity_exceeded", severity: "error" }];
+        }
+        await this.storage.putBlock(input.ciphertext, { kind: "blind-room-pactium-event" });
+        return undefined;
+      },
+      onAfterCommit: async (_result, { existed }) => {
+        if (existed) return;
+        const freshMeta = await this.loadMeta();
+        if (freshMeta === null) return;
+        const updatedMeta: PersistedRoomMeta = {
+          ...freshMeta,
+          epoch: Math.max(freshMeta.epoch, input.commit.epoch),
+          nextSeq: Math.max(freshMeta.nextSeq, input.commit.seq + 1),
+          trackedBlobBytes: freshMeta.trackedBlobBytes + input.ciphertext.byteLength,
+        };
+        await this.saveMeta(updatedMeta);
+        this.meter?.rowsWritten("submit", 1);
+      },
     });
-    if (!res.ok) return res;
-    this.meter?.rowsWritten("submit", 1);
-    const updatedMeta: PersistedRoomMeta = {
-      ...meta,
-      epoch: Math.max(meta.epoch, input.commit.epoch),
-      nextSeq: Math.max(meta.nextSeq, input.commit.seq + 1),
-      trackedBlobBytes: meta.trackedBlobBytes + input.ciphertext.byteLength,
-    };
-    await this.saveMeta(updatedMeta);
     return res;
   }
 
@@ -3296,7 +3298,7 @@ export class BlindRoomStore {
 
     // Pre-verify snapshot proof with chronologically-validated signer windows
     // (retaining full configured signer membership per 08a3741) BEFORE writing blob.
-    const precheckPactium = createPactium({
+    const precheckPactium = createBlindRoomPactiumTracker({
       storage: this.storage,
       policy: windowPrepared.policy,
     });
@@ -3662,7 +3664,7 @@ export class BlindRoomStore {
 
 /**
  * Factory creating a `BlindRoomStore` backed by Cloudflare Durable Objects
- * `SqlStorage` via `pactium/storage/do-sqlite` (zero `node:*` imports,
+ * `SqlStorage` via `@badtower/station-core` storage (zero `node:*` imports,
  * preserves WebSocket Hibernation).
  */
 export function createDurableObjectBlindRoomStore(
@@ -3677,12 +3679,9 @@ export function createDurableObjectBlindRoomStore(
     nowMs?: () => number;
   },
 ): BlindRoomStore {
-  const storage = createDurableObjectSqliteStoragePort(
-    ctx.storage as unknown as DurableObjectStorageLike,
-    {
-      ...(options.tablePrefix !== undefined ? { tablePrefix: options.tablePrefix } : {}),
-    },
-  );
+  const storage = createDurableObjectSqliteStoragePort(ctx.storage, {
+    ...(options.tablePrefix !== undefined ? { tablePrefix: options.tablePrefix } : {}),
+  });
   return new BlindRoomStore({
     storage,
     capacityBytes: options.capacityBytes,

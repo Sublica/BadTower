@@ -1,7 +1,7 @@
 /**
  * The composed `BlindRoom` Durable Object: one verifiable blind room per
  * 32-byte room id, backed by `BlindRoomStore` (`@badtower/station-core`) on
- * `pactium/storage/do-sqlite` and driven by the `cordinary.room.v1`
+ * Cloudflare Durable Object `SqlStorage` and driven by the `cordinary.room.v1`
  * hibernatable WebSocket listener (`@badtower/plugin-cordinary`).
  *
  * The station possesses ZERO decryption keys and ZERO plaintext: it verifies
