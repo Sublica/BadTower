@@ -12,6 +12,6 @@
     "./node-sqlite": "./src/node-sqlite.ts"
   },
   "dependencies": {
-    "pactium": "file:../../../../Meshrix-Platform/Pactium"
+    "pactium": "1.0.0"
   }
 }

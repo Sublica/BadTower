@@ -8,6 +8,6 @@
   "dependencies": {
     "@badtower/station-core": "*",
     "@badtower/plugin-cordinary": "*",
-    "pactium": "file:../../../../Meshrix-Platform/Pactium"
+    "pactium": "1.0.0"
   }
 }

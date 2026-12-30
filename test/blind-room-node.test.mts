@@ -12,6 +12,7 @@
  */
 import { createCipheriv, randomBytes } from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -67,9 +68,10 @@ import {
 } from "pactium";
 import { createNodeSqliteBlindRoomStore } from "@badtower/station-core/node-sqlite";
 
-const VECTORS_DIR = path.resolve(
-  path.dirname(new URL(import.meta.url).pathname),
-  "../../../Meshrix-Platform/Pactium/vectors/v1",
+const VECTORS_DIR = path.join(
+  path.dirname(createRequire(import.meta.url).resolve("pactium/package.json")),
+  "vectors",
+  "v1",
 );
 
 function loadVector(name: string): Record<string, unknown> {

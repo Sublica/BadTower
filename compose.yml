@@ -2,8 +2,6 @@ services:
   badtower:
     build:
       context: .
-      additional_contexts:
-        pactium: ../../Meshrix-Platform/Pactium
     image: badtower-station:local
     read_only: true
     cap_drop: [ALL]

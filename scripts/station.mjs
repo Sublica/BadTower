@@ -610,12 +610,7 @@ async function cmdDockerDeploy({ flags }) {
     "docker version --format {{.Server.Arch}}"]).toString().trim();
   if (!/^\w+$/.test(arch)) fail(`remote docker arch unreadable: ${arch}`);
   console.log(`remote docker arch: ${arch}`);
-  const buildArgs = ["build", "--platform", `linux/${arch}`, "-t", "badtower-station:local"];
-  const localPactium = path.resolve(REPO, "../../Meshrix-Platform/Pactium");
-  if (fs.existsSync(localPactium)) {
-    buildArgs.push("--build-context", `pactium=${localPactium}`);
-  }
-  buildArgs.push(".");
+  const buildArgs = ["build", "--platform", `linux/${arch}`, "-t", "badtower-station:local", "."];
   run("docker", buildArgs, { cwd: REPO });
   const envFile = `LISTEN=${listen}\n`;
   const envTmp = path.join(os.tmpdir(), `badtower-env-${process.pid}`);
