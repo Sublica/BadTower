@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
- * Version-source check. The root package.json is the only place a
- * release version is chosen; every workspace manifest, the lockfile and
- * the newest CHANGELOG entry must agree with it. This script is run by
- * `npm run check`, so a version bump cannot land half-applied.
+ * Version and package-identity check. The root package.json is the single
+ * release version source; every workspace manifest, internal @badtower/*
+ * dependency pin, package-lock.json, and the newest CHANGELOG.md heading
+ * must agree with it. Run by `npm run check` so a bump or rename cannot
+ * land half-applied.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -11,6 +12,29 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const failures = [];
+
+const EXPECTED_PACKAGES = {
+  "package.json": {
+    name: "badtower",
+    private: false,
+    internalDeps: ["@badtower/plugin-cordinary", "@badtower/station-core"],
+  },
+  "packages/station-core/package.json": {
+    name: "@badtower/station-core",
+    private: false,
+    internalDeps: [],
+  },
+  "packages/plugin-cordinary/package.json": {
+    name: "@badtower/plugin-cordinary",
+    private: false,
+    internalDeps: ["@badtower/station-core"],
+  },
+  "apps/station/package.json": {
+    name: "badtower-station",
+    private: true,
+    internalDeps: ["@badtower/plugin-cordinary", "@badtower/station-core"],
+  },
+};
 
 function readJson(relative) {
   const file = path.join(ROOT, relative);
@@ -25,6 +49,14 @@ function readJson(relative) {
 function expect(label, actual, expected) {
   if (actual !== expected) {
     failures.push(`${label}: ${JSON.stringify(actual)} != ${JSON.stringify(expected)}`);
+  }
+}
+
+function checkNoLocalFileDeps(label, deps) {
+  for (const [dep, spec] of Object.entries(deps ?? {})) {
+    if (typeof spec === "string" && spec.startsWith("file:")) {
+      failures.push(`${label}: dependency ${dep} uses local file: specifier ${JSON.stringify(spec)}`);
+    }
   }
 }
 
@@ -49,7 +81,7 @@ function workspaceManifests() {
     const parent = pattern.slice(0, -2);
     for (const entry of fs.readdirSync(path.join(ROOT, parent), { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
-      const manifest = path.join(parent, entry.name, "package.json");
+      const manifest = path.posix.join(parent, entry.name, "package.json");
       if (fs.existsSync(path.join(ROOT, manifest))) manifests.push(manifest);
     }
   }
@@ -57,18 +89,56 @@ function workspaceManifests() {
 }
 
 const manifests = workspaceManifests();
-for (const manifest of manifests) {
-  const pkg = readJson(manifest);
-  if (pkg !== null) expect(`${manifest}: version`, pkg.version, version);
+const allManifests = ["package.json", ...manifests];
+
+for (const expectedManifest of Object.keys(EXPECTED_PACKAGES)) {
+  if (!allManifests.includes(expectedManifest)) {
+    failures.push(`missing expected workspace manifest ${expectedManifest}`);
+  }
+}
+
+for (const manifest of allManifests) {
+  const pkg = manifest === "package.json" ? root : readJson(manifest);
+  if (pkg === null) continue;
+  expect(`${manifest}: version`, pkg.version, version);
+  checkNoLocalFileDeps(manifest, pkg.dependencies);
+  checkNoLocalFileDeps(manifest, pkg.devDependencies);
+  const spec = EXPECTED_PACKAGES[manifest];
+  if (spec === undefined) {
+    failures.push(`${manifest}: unexpected workspace manifest not registered in check-version.mjs`);
+    continue;
+  }
+  expect(`${manifest}: name`, pkg.name, spec.name);
+  expect(`${manifest}: private`, pkg.private, spec.private);
+  for (const dep of spec.internalDeps) {
+    expect(`${manifest}: dependencies[${JSON.stringify(dep)}]`, pkg.dependencies?.[dep], version);
+  }
 }
 
 const lock = readJson("package-lock.json");
 if (lock !== null) {
+  expect("package-lock.json: name", lock.name, EXPECTED_PACKAGES["package.json"].name);
   expect("package-lock.json: version", lock.version, version);
-  expect("package-lock.json: packages[''].version", lock.packages?.[""]?.version, version);
-  for (const manifest of manifests) {
-    const directory = path.dirname(manifest);
-    expect(`package-lock.json: packages['${directory}'].version`, lock.packages?.[directory]?.version, version);
+  for (const manifest of allManifests) {
+    const spec = EXPECTED_PACKAGES[manifest];
+    if (spec === undefined) continue;
+    const key = manifest === "package.json" ? "" : path.posix.dirname(manifest);
+    const entry = lock.packages?.[key];
+    expect(`package-lock.json: packages[${JSON.stringify(key)}].name`, entry?.name, spec.name);
+    expect(`package-lock.json: packages[${JSON.stringify(key)}].version`, entry?.version, version);
+    checkNoLocalFileDeps(`package-lock.json: packages[${JSON.stringify(key)}]`, entry?.dependencies);
+    for (const dep of spec.internalDeps) {
+      expect(
+        `package-lock.json: packages[${JSON.stringify(key)}].dependencies[${JSON.stringify(dep)}]`,
+        entry?.dependencies?.[dep],
+        version,
+      );
+    }
+  }
+  for (const pkgKey of Object.keys(lock.packages ?? {})) {
+    if (pkgKey.startsWith("../")) {
+      failures.push(`package-lock.json: unexpected external relative package entry ${JSON.stringify(pkgKey)}`);
+    }
   }
 }
 
@@ -133,6 +203,6 @@ if (failures.length > 0) {
 }
 
 console.log(
-  `version check: ${version} consistent across package.json, ` +
+  `version check: ${version} consistent across badtower, ` +
     `${manifests.length} workspace manifest(s), package-lock.json and CHANGELOG.md`,
 );

@@ -59,3 +59,21 @@ export function requireSqliteBlob(value: unknown): ArrayBuffer {
 export function fromSqliteBlob(value: unknown): Uint8Array {
   return new Uint8Array(requireSqliteBlob(value));
 }
+
+/**
+ * Constant-time equality over equal-length byte arrays: uses `workerd`'s
+ * `crypto.subtle.timingSafeEqual` when present and falls back to a
+ * constant-work XOR accumulation on standard WebCrypto / Node runtimes.
+ */
+export function constantTimeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  const subtle: SubtleCrypto & {
+    timingSafeEqual?(x: BufferSource, y: BufferSource): boolean;
+  } = crypto.subtle;
+  if (typeof subtle.timingSafeEqual === "function") {
+    return subtle.timingSafeEqual(new Uint8Array(a).buffer, new Uint8Array(b).buffer);
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a[i]! ^ b[i]!;
+  return diff === 0;
+}

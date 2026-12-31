@@ -143,6 +143,14 @@ function sha256(bytes) {
 }
 
 async function main() {
+  if (
+    !fs.existsSync(path.join(ROOT, "packages", "station-core", "dist", "index.js")) ||
+    !fs.existsSync(path.join(ROOT, "packages", "plugin-cordinary", "dist", "index.js"))
+  ) {
+    const tsc = path.join(ROOT, "node_modules", "typescript", "bin", "tsc");
+    run(process.execPath, [tsc, "-p", "packages/station-core/tsconfig.json"]);
+    run(process.execPath, [tsc, "-p", "packages/plugin-cordinary/tsconfig.json"]);
+  }
   const stationDir = path.join(work, "station");
   const ca = path.join(stationDir, "tls", "ca.crt");
   const port = await freePort();

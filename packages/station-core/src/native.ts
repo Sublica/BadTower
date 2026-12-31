@@ -22,10 +22,10 @@
  * Claim and Settle act on the credential's own mailbox and require it to
  * be bound. Revocation stays on `POST /v1/revoke`; health on `/healthz`.
  */
-import { emptyNoStore, readBoundedBody, secureResponse } from "./http";
-import { IN_FLIGHT_WINDOW, MAX_PACKET_BYTES, SUBJECT_BYTES } from "./store";
-import type { Admission } from "./admission";
-import type { Packet, ReserveResult, SubmitResult } from "./store";
+import { emptyNoStore, readBoundedBody, secureResponse } from "./http.js";
+import { IN_FLIGHT_WINDOW, MAX_PACKET_BYTES, SUBJECT_BYTES } from "./store.js";
+import type { Admission } from "./admission.js";
+import type { Packet, ReserveResult, SubmitResult } from "./store.js";
 
 export const NATIVE_PATHS = {
   reserve: "/v1/native/reserve",

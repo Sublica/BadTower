@@ -6,8 +6,8 @@
   "type": "module",
   "description": "The deployable BadTower station Worker: the only composition of station-core and the Cordinary compatibility plugin.",
   "dependencies": {
-    "@badtower/station-core": "*",
-    "@badtower/plugin-cordinary": "*",
+    "@badtower/plugin-cordinary": "0.0.0-preview.0",
+    "@badtower/station-core": "0.0.0-preview.0",
     "pactium": "1.0.0"
   }
 }

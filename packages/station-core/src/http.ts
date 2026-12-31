@@ -17,7 +17,7 @@ const SECURITY_HEADERS = {
  * cache, referrer, content-sniffing, or CORS boundary.
  */
 export function secureResponse(
-  body: BodyInit | null,
+  body: BodyInit | Uint8Array | null,
   init: ResponseInit = {},
 ): Response {
   const headers = new Headers(init.headers);
@@ -25,7 +25,9 @@ export function secureResponse(
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
     headers.set(name, value);
   }
-  return new Response(body, { ...init, headers });
+  const safeBody: BodyInit | null =
+    body instanceof Uint8Array ? new Uint8Array(body) : body;
+  return new Response(safeBody, { ...init, headers });
 }
 
 export async function readBoundedBody(request: Request, maxBytes: number): Promise<BodyRead> {

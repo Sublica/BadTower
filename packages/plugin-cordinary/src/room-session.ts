@@ -10,7 +10,13 @@
  */
 import type { BlindRoomFailureClass, BlindRoomStore } from "@badtower/station-core";
 import { toHex } from "@badtower/station-core";
-import { CborError } from "./transport/cbor";
+import { CborError } from "./transport/cbor.js";
+import {
+  createHibernatableWebSocketPair,
+  createWebSocketUpgradeResponse,
+  type HibernatableDurableObjectStateLike,
+  type HibernatableWebSocketLike,
+} from "./transport/ws.js";
 import {
   ROOM_FAILURE_CLASS,
   ROOM_OUTCOME,
@@ -18,7 +24,7 @@ import {
   encodeRoomStationFrame,
   type RoomClientFrame,
   type RoomStationFrame,
-} from "./room-frames";
+} from "./room-frames.js";
 
 export const ROOM_SUBPROTOCOL = "cordinary.room.v1";
 export const CORDINARY_ROOM_TOKEN_DOMAIN = new TextEncoder().encode(
@@ -68,7 +74,7 @@ type RoomAttachment =
   | { state: "ready"; roomIdHex: string; lastAckSeq: number; readOnly?: boolean };
 
 export interface CordinaryRoomDeps {
-  readonly ctx: DurableObjectState;
+  readonly ctx: HibernatableDurableObjectStateLike;
   readonly store: BlindRoomStore;
   roomId(): Uint8Array;
 }
@@ -103,11 +109,11 @@ export class CordinaryRoom {
 
   constructor(private readonly deps: CordinaryRoomDeps) {}
 
-  private attachment(ws: WebSocket): RoomAttachment {
+  private attachment(ws: HibernatableWebSocketLike): RoomAttachment {
     return decodeRoomAttachment(ws.deserializeAttachment());
   }
 
-  private tryAttachment(ws: WebSocket): RoomAttachment | null {
+  private tryAttachment(ws: HibernatableWebSocketLike): RoomAttachment | null {
     try {
       return this.attachment(ws);
     } catch {
@@ -116,7 +122,7 @@ export class CordinaryRoom {
     }
   }
 
-  private send(ws: WebSocket, frame: RoomStationFrame): void {
+  private send(ws: HibernatableWebSocketLike, frame: RoomStationFrame): void {
     try {
       ws.send(encodeRoomStationFrame(frame));
     } catch {
@@ -124,7 +130,7 @@ export class CordinaryRoom {
     }
   }
 
-  private close(ws: WebSocket, code: number): void {
+  private close(ws: HibernatableWebSocketLike, code: number): void {
     try {
       ws.close(code, "");
     } catch {
@@ -132,7 +138,7 @@ export class CordinaryRoom {
     }
   }
 
-  private broadcast(frame: RoomStationFrame, exclude?: WebSocket): void {
+  private broadcast(frame: RoomStationFrame, exclude?: HibernatableWebSocketLike): void {
     const encoded = encodeRoomStationFrame(frame);
     for (const ws of this.deps.ctx.getWebSockets()) {
       if (ws === exclude) continue;
@@ -147,19 +153,13 @@ export class CordinaryRoom {
   }
 
   accept(): Response {
-    const pair = new WebSocketPair();
-    const client = pair[0];
-    const server = pair[1];
+    const [client, server] = createHibernatableWebSocketPair();
     this.deps.ctx.acceptWebSocket(server, [ROOM_SUBPROTOCOL]);
     server.serializeAttachment({
       state: "awaiting-hello",
       roomIdHex: toHex(this.deps.roomId()),
     } satisfies RoomAttachment);
-    return new Response(null, {
-      status: 101,
-      webSocket: client,
-      headers: { "Sec-WebSocket-Protocol": ROOM_SUBPROTOCOL },
-    });
+    return createWebSocketUpgradeResponse(client, ROOM_SUBPROTOCOL);
   }
 
   revoked(): void {
@@ -168,7 +168,7 @@ export class CordinaryRoom {
     }
   }
 
-  async onMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+  async onMessage(ws: HibernatableWebSocketLike, message: string | ArrayBuffer): Promise<void> {
     if (typeof message === "string") {
       this.close(ws, CLOSE_MALFORMED);
       return;
@@ -197,7 +197,7 @@ export class CordinaryRoom {
   }
 
   private async onAwaitingHello(
-    ws: WebSocket,
+    ws: HibernatableWebSocketLike,
     att: RoomAttachment & { state: "awaiting-hello" },
     frame: RoomClientFrame,
   ): Promise<void> {
@@ -235,7 +235,7 @@ export class CordinaryRoom {
   }
 
   private async onReady(
-    ws: WebSocket,
+    ws: HibernatableWebSocketLike,
     att: RoomAttachment & { state: "ready" },
     frame: RoomClientFrame,
   ): Promise<void> {

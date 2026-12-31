@@ -1,6 +1,6 @@
 # Architecture
 
-BadTower.js is a permanent-mailbox relay with three ownership layers:
+BadTower is a permanent-mailbox relay with three ownership layers:
 
 - `packages/station-core` — the protocol-neutral core: admission
   credential verification, the per-mailbox store, and the native HTTP

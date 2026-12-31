@@ -11,7 +11,7 @@
  * aggregates for reconciliation against Cloudflare's own usage record,
  * which remains authoritative for spend.
  */
-import type { PlanName } from "./plan";
+import type { PlanName } from "./plan.js";
 
 export const OPERATIONS = [
   "reserve",

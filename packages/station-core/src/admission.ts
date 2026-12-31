@@ -7,7 +7,7 @@
  *                      HMAC(key, "btm1" ‖ mailboxId ‖ notAfter)
  *   revoke body      = mailboxId(16) ‖ HMAC(key, "btr1" ‖ mailboxId)
  */
-import { decodeBase64Url } from "./encoding";
+import { constantTimeEqualBytes, decodeBase64Url } from "./encoding.js";
 
 const CREDENTIAL_PREFIX = "btm1.";
 const CREDENTIAL_BYTES = 56; // mailboxId(16) || notAfter(8) || hmac(32)
@@ -22,10 +22,7 @@ export type Admission =
   | { kind: "bad" };
 
 function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  const left = new Uint8Array(a).buffer as ArrayBuffer;
-  const right = new Uint8Array(b).buffer as ArrayBuffer;
-  return crypto.subtle.timingSafeEqual(left, right);
+  return constantTimeEqualBytes(a, b);
 }
 
 export class StationCredentials {

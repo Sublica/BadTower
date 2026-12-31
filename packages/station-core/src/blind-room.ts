@@ -53,8 +53,10 @@ import {
   createDurableObjectSqliteStoragePort,
   type BlindRoomPactiumTracker,
   type BlindRoomStoragePort,
-} from "./blind-room-storage";
-import type { StoreMeter } from "./store";
+  type DurableObjectSqlStorageLike,
+  type DurableObjectStorageLike,
+} from "./blind-room-storage.js";
+import type { StoreMeter } from "./store.js";
 
 export const ROOM_ID_BYTES = 32;
 export const MAX_ROOM_PARENTS = 16;
@@ -3662,13 +3664,21 @@ export class BlindRoomStore {
   }
 }
 
+export interface BlindRoomDurableObjectStateLike {
+  readonly storage: DurableObjectStorageLike & {
+    readonly sql: DurableObjectSqlStorageLike & {
+      readonly databaseSize: number;
+    };
+  };
+}
+
 /**
  * Factory creating a `BlindRoomStore` backed by Cloudflare Durable Objects
  * `SqlStorage` via `@badtower/station-core` storage (zero `node:*` imports,
  * preserves WebSocket Hibernation).
  */
 export function createDurableObjectBlindRoomStore(
-  ctx: DurableObjectState,
+  ctx: BlindRoomDurableObjectStateLike,
   options: {
     capacityBytes: () => number;
     meter?: StoreMeter;

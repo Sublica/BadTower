@@ -1,10 +1,67 @@
 {
-  "name": "badtower-js",
+  "name": "badtower",
   "version": "0.0.0-preview.0",
-  "private": true,
+  "private": false,
   "license": "AGPL-3.0-or-later",
   "type": "module",
   "description": "Open-source invitation-gated opaque relay for Cloudflare Workers with SQLite-backed Durable Objects.",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./station-core": {
+      "types": "./dist/station-core.d.ts",
+      "import": "./dist/station-core.js",
+      "default": "./dist/station-core.js"
+    },
+    "./node-sqlite": {
+      "types": "./dist/node-sqlite.d.ts",
+      "import": "./dist/node-sqlite.js",
+      "default": "./dist/node-sqlite.js"
+    },
+    "./plugin-cordinary": {
+      "types": "./dist/plugin-cordinary.d.ts",
+      "import": "./dist/plugin-cordinary.js",
+      "default": "./dist/plugin-cordinary.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "badtower": "./bin/badtower.mjs"
+  },
+  "files": [
+    "bin/badtower.mjs",
+    "dist",
+    "scripts/station.mjs",
+    "scripts/container-entrypoint.sh",
+    "scripts/container-healthcheck.mjs",
+    "apps/station/package.json",
+    "apps/station/wrangler.jsonc",
+    "apps/station/src",
+    "Dockerfile",
+    "compose.yml",
+    "docs/*.md",
+    "ARCHITECTURE.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Sublica/BadTower.git"
+  },
+  "homepage": "https://github.com/Sublica/BadTower#readme",
+  "bugs": {
+    "url": "https://github.com/Sublica/BadTower/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "workspaces": [
     "packages/*",
     "apps/*"
@@ -13,22 +70,26 @@
     "node": ">=22.0.0"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p test/tsconfig.json && tsc --noEmit -p test/tsconfig.node.json",
+    "build": "tsc -p packages/station-core/tsconfig.json && tsc -p packages/plugin-cordinary/tsconfig.json && tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
+    "typecheck": "npm run build && tsc --noEmit -p tsconfig.json && tsc --noEmit -p test/tsconfig.json && tsc --noEmit -p test/tsconfig.node.json",
     "check:version": "node scripts/check-version.mjs",
-    "check:scripts": "node --check scripts/station.mjs && node --check scripts/check-version.mjs && node --check scripts/interop.mjs && node --check scripts/container-healthcheck.mjs && sh -n scripts/container-entrypoint.sh",
+    "check:scripts": "node --check bin/badtower.mjs && node --check scripts/station.mjs && node --check scripts/check-version.mjs && node --check scripts/interop.mjs && node --check scripts/container-healthcheck.mjs && sh -n scripts/container-entrypoint.sh",
     "check:generated": "wrangler types apps/station/worker-configuration.d.ts --check -c apps/station/wrangler.jsonc",
-    "test": "vitest run",
-    "test:workers": "vitest run --project workers",
-    "test:core": "vitest run --project core",
-    "test:node": "vitest run --project node",
+    "test": "npm run build && vitest run",
+    "test:workers": "npm run build && vitest run --project workers",
+    "test:core": "npm run build && vitest run --project core",
+    "test:node": "npm run build && vitest run --project node",
     "station": "node scripts/station.mjs",
-    "interop": "node scripts/interop.mjs",
+    "interop": "npm run build && node scripts/interop.mjs",
     "container:up": "docker compose up --build -d",
     "container:down": "docker compose down",
-    "dryrun": "wrangler deploy --dry-run -c apps/station/wrangler.jsonc",
-    "check": "npm run check:version && npm run typecheck && npm run check:scripts && npm run check:generated && npm run test && npm run dryrun"
+    "dryrun": "npm run build && wrangler deploy --dry-run -c apps/station/wrangler.jsonc",
+    "check": "npm run check:version && npm run build && tsc --noEmit -p tsconfig.json && tsc --noEmit -p test/tsconfig.json && tsc --noEmit -p test/tsconfig.node.json && npm run check:scripts && npm run check:generated && vitest run && wrangler deploy --dry-run -c apps/station/wrangler.jsonc"
   },
   "dependencies": {
+    "@badtower/plugin-cordinary": "0.0.0-preview.0",
+    "@badtower/station-core": "0.0.0-preview.0",
     "pactium": "1.0.0"
   },
   "devDependencies": {

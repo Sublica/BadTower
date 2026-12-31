@@ -568,7 +568,7 @@ function cmdTls({ flags }) {
 
 function cmdCloudflareDeploy({ flags }) {
   const dir = flags.dir ?? fail("--dir required");
-  const varsFile = path.join(dir, ".dev.vars");
+  const varsFile = path.resolve(dir, ".dev.vars");
   if (!fs.existsSync(varsFile)) fail(`${varsFile} is missing; run station init first`);
   const config = path.join("apps", "station", "wrangler.jsonc");
   const args = ["wrangler", "deploy", "--secrets-file", varsFile];
@@ -1027,7 +1027,33 @@ const commands = {
   metrics: async (a) => cmdMetrics(a),
 };
 
+const USAGE = `usage: badtower <command> [flags]
+
+commands:
+  init --dir DIR
+  check-config --dir DIR [--plan free|paid] [--capacity BYTES]
+  invite --dir DIR [--mailbox HEX32] [--bind-within 7d] [--out FILE]
+  metrics-key --dir DIR
+  revocation-mint --dir DIR --mailbox HEX [--out FILE]
+  revoke --dir DIR --station URL --mailbox HEX [--ca PEM]
+  native <version|reserve|submit|claim|settle|capacity> --station URL --credential-file FILE [--ca PEM] ...
+  room <sync|configure|append|snapshot|revoke> --room HEX --station URL [--credential-file FILE | --dir DIR | --operator-key KEY] [--ca PEM] [--json] ...
+  tls --dir DIR --ip ADDR [--dns NAME]
+  cloudflare-deploy --dir DIR [--name WORKER] [--domain NAME]
+  docker-deploy --ssh HOST --dir DIR --listen IP:PORT [--remote-dir PATH]
+  health --station URL [--ca PEM]
+  metrics --dir DIR --station URL [--ca PEM]`;
+
 const [command, ...rest] = process.argv.slice(2);
+if (command === "--help" || command === "-h" || command === "help") {
+  console.log(USAGE);
+  process.exit(0);
+}
+if (command === "--version" || command === "-V") {
+  const pkg = JSON.parse(fs.readFileSync(path.join(REPO, "package.json"), "utf8"));
+  console.log(pkg.version);
+  process.exit(0);
+}
 const handler = commands[command];
 if (handler === undefined) {
   fail(`unknown command '${command ?? ""}' — expected: ${Object.keys(commands).join(", ")}`);

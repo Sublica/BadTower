@@ -1,10 +1,11 @@
 # Changelog
 
-All notable changes to BadTower.js are recorded here. The release version
+All notable changes to BadTower are recorded here. The release version
 lives in the root `package.json`; `npm run check:version` requires every
-workspace manifest, `package-lock.json` and the newest heading below to
-agree with it. The version is a source identifier, not a claim that a
-tag, image or hosted deployment exists.
+workspace manifest, internal `@badtower/*` dependency pin,
+`package-lock.json` and the newest heading below to agree with it. The
+version is a source identifier, not a claim that a tag, image or hosted
+deployment exists.
 
 ## [0.0.0-preview.0] - 2026-11-16
 
@@ -22,7 +23,10 @@ before the first tagged release; no tag or published artifact is implied.
 - SQLite-backed `Mailbox` Durable Object with permanent undelivered
   storage, at-least-once claim/replay and an in-flight window.
 - Offline-minted `btm1` admission credentials and `btr1` revocation,
-  plus the `station.mjs` operator CLI.
+  plus the `badtower` (`station.mjs`) operator CLI and public npm package
+  manifests (`badtower`, `@badtower/station-core`,
+  `@badtower/plugin-cordinary`) with tag-triggered OIDC Trusted Publisher
+  release automation.
 - Cloudflare, Docker and local-TLS deployment paths.
 - Version-source checking and this changelog.
 - Product, context, native-contract, cost, and abuse/capacity

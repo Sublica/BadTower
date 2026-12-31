@@ -21,9 +21,9 @@ import {
   type PactiumCanonicalValue,
   type PactiumRecord,
 } from "pactium";
-import { BlindRoomStore } from "./blind-room";
-import { parseBlockRefs, type BlindRoomStoragePort } from "./blind-room-storage";
-import type { StoreMeter } from "./store";
+import { BlindRoomStore } from "./blind-room.js";
+import { parseBlockRefs, type BlindRoomStoragePort } from "./blind-room-storage.js";
+import type { StoreMeter } from "./store.js";
 
 export const PACTIUM_SQLITE_FILE = "pactium.sqlite" as const;
 

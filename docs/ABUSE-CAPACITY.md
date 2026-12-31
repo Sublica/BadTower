@@ -1,7 +1,7 @@
 # Abuse and capacity boundaries
 
 This document describes the abuse model, implemented bounds, and
-Cloudflare billing effects of BadTower.js.
+Cloudflare billing effects of BadTower.
 
 ## The threat model
 

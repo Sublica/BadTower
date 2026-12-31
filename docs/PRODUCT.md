@@ -1,6 +1,6 @@
 # Product
 
-BadTower.js is an invitation-gated, protocol-neutral **communication
+BadTower is an invitation-gated, protocol-neutral **communication
 Station**: a permanent mailbox relay that stores opaque packets until the
 recipient claims and settles them. It is infrastructure, not an
 application, an identity system, or a protocol implementation.
@@ -51,7 +51,7 @@ application, an identity system, or a protocol implementation.
 
 ## Non-goals
 
-BadTower.js is not:
+BadTower is not:
 
 - an identity provider, key custodian, trust authority, or approval
   service;
@@ -73,7 +73,7 @@ BadTower.js is not:
 | Revocation (`POST /v1/revoke`) | `packages/station-core` + Worker edge | Operator-verified mailbox destruction |
 | Compatibility listeners (`cordinary.mailbox.v1`, `cordinary.room.v1`) | `packages/plugin-cordinary` | Cordinary mailbox and blind-room WebSocket bindings over station core |
 | Deployable Worker | `apps/station` | The only composition of core and the compatibility listener |
-| Operator CLI | `scripts/station.mjs` | Offline key, invitation, TLS and deploy operations |
+| Operator CLI | `bin/badtower.mjs` (`scripts/station.mjs`) | Offline key, invitation, TLS and deploy operations (`badtower <command>`) |
 
 ## Success criteria
 

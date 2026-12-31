@@ -3,9 +3,16 @@
 All privileged material lives in a private directory you pass with
 `--dir`. Nothing private is tracked in this repository.
 
+Every command below can be run via the published npm CLI
+(`npx badtower <command>`, or `badtower <command>` after
+`npm install -g badtower`) or from a repository checkout via
+`npm run station -- <command>`.
+
 ## Setup
 
 ```sh
+npx badtower init --dir ~/private/badtower
+# or from a source checkout:
 npm run station -- init --dir ~/private/badtower
 ```
 

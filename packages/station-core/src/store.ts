@@ -25,7 +25,7 @@
  * The store owns only SQLite semantics — connections, listeners and
  * frame grammars belong to whoever composes it.
  */
-import { fromSqliteBlob } from "./encoding";
+import { constantTimeEqualBytes, fromSqliteBlob } from "./encoding.js";
 
 export const SUBJECT_BYTES = 32;
 export const IN_FLIGHT_WINDOW = 16;
@@ -71,6 +71,26 @@ export type StoreMeter = {
   observeStorage(bytes: number): void;
 };
 
+export type MailboxSqlValue = ArrayBuffer | string | number | null;
+
+export interface MailboxSqlStorageLike {
+  exec<
+    T extends Record<string, MailboxSqlValue> = Record<string, MailboxSqlValue>,
+  >(
+    query: string,
+    ...bindings: unknown[]
+  ): { toArray(): T[] };
+  readonly databaseSize: number;
+}
+
+export interface MailboxDurableObjectStateLike {
+  readonly storage: {
+    readonly sql: MailboxSqlStorageLike;
+    transactionSync<T>(closure: () => T): T;
+    deleteAll(): Promise<void>;
+  };
+}
+
 type Meta = { subject: Uint8Array | null; revoked: boolean; via: BindingVia | null };
 
 /** A subarray's .buffer is its parent's — storing it would leak the whole message. */
@@ -84,19 +104,7 @@ function owned(bytes: Uint8Array): ArrayBuffer {
  * work byte loop elsewhere (plain Node has no such primitive).
  */
 function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  const subtle = crypto.subtle as SubtleCrypto & {
-    timingSafeEqual?(x: BufferSource, y: BufferSource): boolean;
-  };
-  if (typeof subtle.timingSafeEqual === "function") {
-    return subtle.timingSafeEqual(
-      new Uint8Array(a).buffer as ArrayBuffer,
-      new Uint8Array(b).buffer as ArrayBuffer,
-    );
-  }
-  let diff = 0;
-  for (let i = 0; i < a.length; i += 1) diff |= a[i]! ^ b[i]!;
-  return diff === 0;
+  return constantTimeEqualBytes(a, b);
 }
 
 /**
@@ -132,7 +140,7 @@ export class MailboxStore {
   private schemaUpgraded = false;
 
   constructor(
-    private readonly ctx: DurableObjectState,
+    private readonly ctx: MailboxDurableObjectStateLike,
     private readonly options: { capacityBytes(): number; meter?: StoreMeter | undefined },
   ) {}
 

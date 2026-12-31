@@ -1,6 +1,6 @@
 # Context and terminology
 
-This document fixes the words used by BadTower.js and the ownership
+This document fixes the words used by BadTower and the ownership
 boundary between the Station, its plugins, protocol implementations, and
 endpoint applications. When a term is ambiguous, this document wins for
 BadTower repository work; protocol semantics still belong to the protocol
@@ -12,7 +12,7 @@ that defines them.
 | --- | --- | --- |
 | **Cordinary** | Protocol semantics, identifiers, negotiation, wire, lifecycle, conformance | BadTower adapters, fixtures, packages, tests, releases, support, operation |
 | **Lico** | Endpoint keys, Provider selection, decryption, plaintext, trust, approval, local effects, final effect evidence, client experience | Station storage, routing, admission, revocation |
-| **BadTower.js** | One protocol-neutral Station: native contract, mailbox store, health, capacity, graceful shutdown, bounded state, recovery, privacy-minimal operation evidence | Protocol semantics, endpoint trust, application identity, client behavior |
+| **BadTower** | One protocol-neutral Station: native contract, mailbox store, health, capacity, graceful shutdown, bounded state, recovery, privacy-minimal operation evidence | Protocol semantics, endpoint trust, application identity, client behavior |
 | **Compatibility plugin** | Its listener, exact protocol binding, configuration, bounded state and resources, evidence, artifact, tests, release, support, retirement | Core tables, another plugin's state, protocol translation |
 | **Deployment supervisor** | Starting, stopping, upgrading, rolling back and isolating separately packaged plugin processes | Native contract semantics, mailbox state ownership |
 | **Operator** | Station key custody, invitation minting, revocation, TLS, deployment, cost and incident response | Endpoint plaintext, endpoint identity, protocol conformance |
@@ -113,7 +113,7 @@ or registries; store protocol descriptors or plugin-specific state;
 expose raw internals; or widen its contract for one plugin.
 
 **Deployment supervisor** — the process or platform that owns plugin
-process lifecycle. BadTower.js does not ship one in this repository;
+process lifecycle. BadTower does not ship one in this repository;
 `apps/station` is a build-time composition, not a supervisor.
 
 ## Protocol and application terms

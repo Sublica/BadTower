@@ -1,4 +1,8 @@
-export { CborError, CborReader, CborWriter } from "./transport/cbor";
+export { CborError, CborReader, CborWriter } from "./transport/cbor.js";
+export type {
+  HibernatableDurableObjectStateLike,
+  HibernatableWebSocketLike,
+} from "./transport/ws.js";
 export {
   MAX_FRAME_BYTES,
   MAX_PACKET_BYTES,
@@ -6,10 +10,10 @@ export {
   decodeStationFrame,
   encodeClientFrame,
   encodeStationFrame,
-} from "./frames";
-export type { ClientFrame, StationFrame } from "./frames";
-export { CordinaryMailbox, SUBPROTOCOL, isMailboxUpgrade } from "./session";
-export type { CordinaryMailboxDeps } from "./session";
+} from "./frames.js";
+export type { ClientFrame, StationFrame } from "./frames.js";
+export { CordinaryMailbox, SUBPROTOCOL, isMailboxUpgrade } from "./session.js";
+export type { CordinaryMailboxDeps } from "./session.js";
 export {
   MAX_ROOM_EVENT_BYTES,
   MAX_ROOM_FRAME_BYTES,
@@ -23,12 +27,12 @@ export {
   decodeRoomStationFrame,
   encodeRoomClientFrame,
   encodeRoomStationFrame,
-} from "./room-frames";
-export type { RoomClientFrame, RoomStationFrame } from "./room-frames";
+} from "./room-frames.js";
+export type { RoomClientFrame, RoomStationFrame } from "./room-frames.js";
 export {
   CORDINARY_ROOM_TOKEN_DOMAIN,
   CordinaryRoom,
   ROOM_SUBPROTOCOL,
   isRoomUpgrade,
-} from "./room-session";
-export type { CordinaryRoomDeps } from "./room-session";
+} from "./room-session.js";
+export type { CordinaryRoomDeps } from "./room-session.js";

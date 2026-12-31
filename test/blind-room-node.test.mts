@@ -3,7 +3,7 @@
  * cross-language `Pactium/vectors/v1/*.json` golden-vector conformance.
  *
  * Proves:
- * 1. All 6 frozen `Pactium/vectors/v1/*.json` golden vectors pass inside BadTower.js.
+ * 1. All 6 frozen `Pactium/vectors/v1/*.json` golden vectors pass inside BadTower.
  * 2. `createNodeSqliteBlindRoomStore` persists Hash-DAG blind commits and
  *    2-of-3 ML-DSA-87 quorum-signed verifiable snapshots to a real SQLite file
  *    with 0% plaintext leakage on disk.

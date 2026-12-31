@@ -3,40 +3,41 @@ export {
   MAILBOX_ID_BYTES,
   REVOKE_BODY_BYTES,
   StationCredentials,
-} from "./admission";
-export type { Admission } from "./admission";
+} from "./admission.js";
+export type { Admission } from "./admission.js";
 export {
+  constantTimeEqualBytes,
   decodeBase64Url,
   fromSqliteBlob,
   hexToBytes,
   requireSqliteBlob,
   toBase64Url,
   toHex,
-} from "./encoding";
-export { MAX_HTTP_BODY_BYTES, emptyNoStore, readBoundedBody, secureResponse } from "./http";
-export type { BodyRead } from "./http";
+} from "./encoding.js";
+export { MAX_HTTP_BODY_BYTES, emptyNoStore, readBoundedBody, secureResponse } from "./http.js";
+export type { BodyRead } from "./http.js";
 export {
   DEFAULT_MAX_RATE_LIMIT_KEYS,
   SlidingBurstLimiter,
   isLoopbackIp,
   parseTrustedProxies,
   resolveClientIp,
-} from "./rate-limit";
+} from "./rate-limit.js";
 export type {
   ClientIpOptions,
   RateLimitDecision,
   RateLimitRejected,
   RateLimitResult,
   SlidingBurstLimiterOptions,
-} from "./rate-limit";
-export { CostMetrics, METRICS, OPERATIONS, STORE_OPERATIONS } from "./metrics";
-export type { Operation } from "./metrics";
+} from "./rate-limit.js";
+export { CostMetrics, METRICS, OPERATIONS, STORE_OPERATIONS } from "./metrics.js";
+export type { Operation } from "./metrics.js";
 export {
   DEFAULT_MAILBOX_CAPACITY_BYTES,
   PLANS,
   resolvePlan,
-} from "./plan";
-export type { PlanEnv, PlanLimits, PlanName, ResolvedPlan } from "./plan";
+} from "./plan.js";
+export type { PlanEnv, PlanLimits, PlanName, ResolvedPlan } from "./plan.js";
 export {
   NATIVE_CONTRACT_VERSION,
   NATIVE_CONTRACT_VERSION_TEXT,
@@ -44,8 +45,8 @@ export {
   NATIVE_PATHS,
   NATIVE_REASON,
   handleNativeRequest,
-} from "./native";
-export type { NativeMailbox } from "./native";
+} from "./native.js";
+export type { NativeMailbox } from "./native.js";
 export {
   BlindRoomStore,
   ENVELOPE_DOMAIN_EPOCH_TRANSITION,
@@ -66,12 +67,13 @@ export {
   validSnapshotProof,
   validSnapshotDeltas,
   validBlindCommit,
-} from "./blind-room";
+} from "./blind-room.js";
 export type {
   BinaryAppendOutcome,
   BinaryRoomEventSummary,
   BinarySnapshotOutcome,
   BlindRoomConfigInput,
+  BlindRoomDurableObjectStateLike,
   BlindRoomFailureClass,
   BlindRoomInfo,
   BlindRoomStoreOptions,
@@ -79,11 +81,11 @@ export type {
   SnapshotTransitionHeaderRecord,
   StoredBinaryRoomEvent,
   StoredBinaryRoomSnapshot,
-} from "./blind-room";
+} from "./blind-room.js";
 export {
   createDurableObjectSqliteStoragePort,
   createMemoryStoragePort,
-} from "./blind-room-storage";
+} from "./blind-room-storage.js";
 export type {
   BlindRoomStoragePort,
   DurableObjectSqlCursor,
@@ -92,7 +94,7 @@ export type {
   DurableObjectSqliteStorageOptions,
   DurableObjectSqliteStoragePort,
   DurableObjectStorageLike,
-} from "./blind-room-storage";
+} from "./blind-room-storage.js";
 export {
   IN_FLIGHT_WINDOW,
   isStorageFull,
@@ -100,11 +102,14 @@ export {
   MailboxStore,
   SEQUENCE_FLOOR,
   SUBJECT_BYTES,
-} from "./store";
+} from "./store.js";
 export type {
   BindingVia,
+  MailboxDurableObjectStateLike,
+  MailboxSqlStorageLike,
+  MailboxSqlValue,
   Packet,
   ReserveResult,
   StoreMeter,
   SubmitResult,
-} from "./store";
+} from "./store.js";

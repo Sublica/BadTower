@@ -7,7 +7,7 @@
  * - Station frames: 48=ROOM_READY, 49=ROOM_RESULT, 50=ROOM_EVENT,
  *                   51=ROOM_SNAPSHOT, 52=ROOM_SYNC_DONE
  */
-import { CborError, CborReader, CborWriter } from "./transport/cbor";
+import { CborError, CborReader, CborWriter } from "./transport/cbor.js";
 
 export const MAX_ROOM_PARENTS = 16;
 export const MAX_ROOM_EVENT_BYTES = 524_288;

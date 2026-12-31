@@ -4,7 +4,7 @@
  * is closed per type — an unknown, duplicate, unordered or wrongly-sized
  * member, or any trailing byte, rejects the whole frame.
  */
-import { CborError, CborReader, CborWriter } from "./transport/cbor";
+import { CborError, CborReader, CborWriter } from "./transport/cbor.js";
 
 export const MAX_PACKET_BYTES = 524288;
 export const MAX_FRAME_BYTES = MAX_PACKET_BYTES + 128;

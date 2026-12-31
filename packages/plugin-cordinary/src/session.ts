@@ -18,13 +18,19 @@
  * coalesced queues drain within the active microtask turn, preserving
  * Cloudflare Durable Object WebSocket Hibernation (zero idle compute cost).
  */
-import { CborError } from "./transport/cbor";
+import { CborError } from "./transport/cbor.js";
+import {
+  createHibernatableWebSocketPair,
+  createWebSocketUpgradeResponse,
+  type HibernatableDurableObjectStateLike,
+  type HibernatableWebSocketLike,
+} from "./transport/ws.js";
 import {
   decodeClientFrame,
   encodeStationFrame,
   type ClientFrame,
   type StationFrame,
-} from "./frames";
+} from "./frames.js";
 import {
   IN_FLIGHT_WINDOW,
   toHex,
@@ -100,7 +106,7 @@ type PendingAckBatch = {
 };
 
 export type CordinaryMailboxDeps = {
-  ctx: DurableObjectState;
+  ctx: HibernatableDurableObjectStateLike;
   store: MailboxStore;
   mailboxId(): Uint8Array;
   /** Route one packet to its target mailbox (first 16 handle bytes). */
@@ -145,15 +151,15 @@ export class CordinaryMailbox {
     string,
     { target: Uint8Array; entries: PendingSendEntry[]; scheduled: boolean }
   >();
-  private readonly ackBatches = new Map<WebSocket, PendingAckBatch>();
+  private readonly ackBatches = new Map<HibernatableWebSocketLike, PendingAckBatch>();
 
   constructor(private readonly deps: CordinaryMailboxDeps) {}
 
-  private attachment(ws: WebSocket): Attachment {
+  private attachment(ws: HibernatableWebSocketLike): Attachment {
     return decodeAttachment(ws.deserializeAttachment());
   }
 
-  private tryAttachment(ws: WebSocket): Attachment | null {
+  private tryAttachment(ws: HibernatableWebSocketLike): Attachment | null {
     try {
       return this.attachment(ws);
     } catch {
@@ -162,7 +168,7 @@ export class CordinaryMailbox {
     }
   }
 
-  private send(ws: WebSocket, frame: StationFrame): void {
+  private send(ws: HibernatableWebSocketLike, frame: StationFrame): void {
     try {
       ws.send(encodeStationFrame(frame));
     } catch {
@@ -173,7 +179,7 @@ export class CordinaryMailbox {
     }
   }
 
-  private close(ws: WebSocket, code: number): void {
+  private close(ws: HibernatableWebSocketLike, code: number): void {
     this.ackBatches.delete(ws);
     try {
       ws.close(code, "");
@@ -188,18 +194,12 @@ export class CordinaryMailbox {
    * socket cannot outlive it and bind afterwards.
    */
   accept(notAfter: number): Response {
-    const pair = new WebSocketPair();
-    const client = pair[0];
-    const server = pair[1];
+    const [client, server] = createHibernatableWebSocketPair();
     this.deps.ctx.acceptWebSocket(server, [SUBPROTOCOL]);
     const nonce = crypto.getRandomValues(new Uint8Array(32));
     server.serializeAttachment({ state: "challenged", nonce, notAfter } satisfies Attachment);
     this.send(server, { kind: "challenge", nonce });
-    return new Response(null, {
-      status: 101,
-      webSocket: client,
-      headers: { "Sec-WebSocket-Protocol": SUBPROTOCOL },
-    });
+    return createWebSocketUpgradeResponse(client, SUBPROTOCOL);
   }
 
   /** A packet landed in the mailbox: fill every ready socket's window. */
@@ -223,7 +223,7 @@ export class CordinaryMailbox {
     }
   }
 
-  async onMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+  async onMessage(ws: HibernatableWebSocketLike, message: string | ArrayBuffer): Promise<void> {
     if (typeof message === "string") {
       this.close(ws, CLOSE_MALFORMED);
       return;
@@ -252,7 +252,7 @@ export class CordinaryMailbox {
   }
 
   private async onChallenged(
-    ws: WebSocket,
+    ws: HibernatableWebSocketLike,
     attachment: Attachment & { state: "challenged" },
     frame: ClientFrame,
   ): Promise<void> {
@@ -390,7 +390,7 @@ export class CordinaryMailbox {
     }
   }
 
-  private enqueueAck(ws: WebSocket, sequence: number): Promise<void> {
+  private enqueueAck(ws: HibernatableWebSocketLike, sequence: number): Promise<void> {
     let pending = this.ackBatches.get(ws);
     if (pending === undefined) {
       const sequences = new Set<number>([sequence]);
@@ -425,7 +425,7 @@ export class CordinaryMailbox {
   }
 
   private async onReady(
-    ws: WebSocket,
+    ws: HibernatableWebSocketLike,
     attachment: Attachment & { state: "ready" },
     frame: ClientFrame,
   ): Promise<void> {
@@ -472,7 +472,10 @@ export class CordinaryMailbox {
     }
   }
 
-  private fill(ws: WebSocket, attachment: Attachment & { state: "ready" }): void {
+  private fill(
+    ws: HibernatableWebSocketLike,
+    attachment: Attachment & { state: "ready" },
+  ): void {
     const room = IN_FLIGHT_WINDOW - attachment.inflight.length;
     if (room > 0) {
       const packets = this.deps.store.listenerClaim(attachment.inflight, room) ?? [];

@@ -26,6 +26,7 @@
     "noEmit": true
   },
   "include": [
+    "src",
     "packages/station-core/src",
     "packages/plugin-cordinary/src",
     "apps/station/src",

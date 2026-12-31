@@ -6,7 +6,8 @@ COPY packages/plugin-cordinary/package.json packages/plugin-cordinary/package.js
 COPY apps/station/package.json apps/station/package.json
 RUN npm ci --ignore-scripts
 COPY . .
-RUN npx wrangler deploy --dry-run --outdir /tmp/station-dist -c apps/station/wrangler.jsonc && \
+RUN npm run build && \
+    npx wrangler deploy --dry-run --outdir /tmp/station-dist -c apps/station/wrangler.jsonc && \
     WORKERD_BIN=$(node -e 'import("workerd").then((m) => process.stdout.write(String(m.default?.default ?? m.default)))') && \
     install -m 0755 "$WORKERD_BIN" /tmp/workerd-bin
 

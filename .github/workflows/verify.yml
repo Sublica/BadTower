@@ -30,6 +30,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - run: npm run build
       - name: Install the published cordinary-client 0.3.0
         run: |
           rustup toolchain install 1.95.0 --profile minimal

@@ -1,6 +1,6 @@
 # Status
 
-Last updated: 2026-12-25. Source version: `0.0.0-preview.0`
+Last updated: 2026-12-31. Source version: `0.0.0-preview.0`
 (`package.json`; see `CHANGELOG.md`). Native contract version: `1.0`
 (`GET /v1/native/version`).
 
@@ -12,7 +12,7 @@ and an earlier section being strong does not prove a later one.
 
 ## 1. 意图 (Intent)
 
-BadTower.js is a protocol-neutral, invitation-gated communication
+BadTower is a protocol-neutral, invitation-gated communication
 Station: one permanent mailbox per mailbox id, opaque packets stored
 until the recipient settles them or the operator revokes the mailbox.
 The Station is untrusted infrastructure. It is not an identity provider,
@@ -41,8 +41,9 @@ Implemented in this repository:
 - `apps/station` — the deployable Worker and the composed `Mailbox` and
   `BlindRoom` Durable Objects; the only place core and plugin are wired
   together.
-- `scripts/station.mjs` — offline key/invitation/TLS/deploy CLI.
-- `scripts/check-version.mjs` — single version source check.
+- `bin/badtower.mjs` & `scripts/station.mjs` — offline key/invitation/TLS/deploy CLI (`badtower <command>`).
+- `src/` — public `badtower` library entrypoints re-exporting `@badtower/station-core` and `@badtower/plugin-cordinary`.
+- `scripts/check-version.mjs` — single version and package-identity check across `badtower`, `@badtower/station-core`, `@badtower/plugin-cordinary`, `badtower-station`, `package-lock.json`, and `CHANGELOG.md`.
 - `scripts/interop.mjs` — local two-endpoint interop harness.
 - Native contract version `1.0`, served at `GET /v1/native/version` and
   documented in `API.md` and `NATIVE-CONTRACT.md`.
@@ -71,11 +72,12 @@ Local verification checks available in this repository:
 
 | Check | Command | Scope |
 | --- | --- | --- |
-| Version source | `npm run check:version` | Verifies `0.0.0-preview.0` matches across root manifest, 3 workspace manifests, lockfile and CHANGELOG |
-| TypeScript | `npm run typecheck` | Typechecks source and test projects |
+| Version source | `npm run check:version` | Verifies `0.0.0-preview.0` and package names/pins match across `badtower`, 3 workspace manifests, lockfile and CHANGELOG |
+| Package build | `npm run build` | Emits ESM `.js` and `.d.ts` into `packages/station-core/dist`, `packages/plugin-cordinary/dist`, and root `dist` |
+| TypeScript | `npm run typecheck` | Builds packages and typechecks source and test projects |
 | Native contract | `npm run test:core` | Native suite plus the 16 data-file conformance cases from `test/conformance/` |
-| Full repository check | `npm run check` | Version, typecheck, script syntax, generated types, all tests, wrangler dry-run |
-| Two-endpoint interop | `node scripts/interop.mjs` | Local HTTPS two-endpoint scenario with `cordinary-client 0.2.0` and `wrangler dev --local` |
+| Full repository check | `npm run check` | Version, package build, typecheck, script syntax, generated types, all tests, wrangler dry-run |
+| Two-endpoint interop | `node scripts/interop.mjs` | Local HTTPS two-endpoint scenario with `cordinary-client 0.3.0` and `wrangler dev --local` |
 
 Not verified: Cloudflare invoice amounts, a production deployment, or
 free-plan limit behavior under load.
@@ -83,12 +85,16 @@ free-plan limit behavior under load.
 ## 4. 发布 (Release)
 
 - The only version source is the root `package.json` version,
-  `0.0.0-preview.0`. Workspace manifests and `package-lock.json` must
-  match it; `CHANGELOG.md` must contain exactly one matching heading.
-  The bump procedure is in `VERSIONING.md`.
-- There is **no tagged release, no published image, and no hosted
-  deployment** claimed by this repository state. The version is a source
-  identifier, not a release artifact.
+  `0.0.0-preview.0`. Workspace manifests, internal `@badtower/*`
+  dependency pins, and `package-lock.json` must match it; `CHANGELOG.md`
+  must contain exactly one matching heading. The bump procedure is in
+  `VERSIONING.md`.
+- Public npm packages (`@badtower/station-core`,
+  `@badtower/plugin-cordinary`, and `badtower`) are configured for
+  tag-triggered (`v*`) OIDC Trusted Publishing via
+  `.github/workflows/release.yml`. At `0.0.0-preview.0` there is **no
+  tagged release, no published image, and no hosted deployment** claimed
+  by this repository state.
 - The native contract version (`1.0`) is independent of the package
   version. Its change rules are in `NATIVE-CONTRACT.md`.
 
