@@ -1,6 +1,6 @@
 {
   "name": "@badtower/plugin-cordinary",
-  "version": "0.0.0-preview.0",
+  "version": "0.1.0",
   "private": false,
   "license": "AGPL-3.0-or-later",
   "type": "module",
@@ -40,6 +40,6 @@
     "prepack": "npm run build"
   },
   "dependencies": {
-    "@badtower/station-core": "0.0.0-preview.0"
+    "@badtower/station-core": "0.1.0"
   }
 }

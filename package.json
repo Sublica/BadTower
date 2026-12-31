@@ -1,6 +1,6 @@
 {
   "name": "badtower",
-  "version": "0.0.0-preview.0",
+  "version": "0.1.0",
   "private": false,
   "license": "AGPL-3.0-or-later",
   "type": "module",
@@ -88,8 +88,8 @@
     "check": "npm run check:version && npm run build && tsc --noEmit -p tsconfig.json && tsc --noEmit -p test/tsconfig.json && tsc --noEmit -p test/tsconfig.node.json && npm run check:scripts && npm run check:generated && vitest run && wrangler deploy --dry-run -c apps/station/wrangler.jsonc"
   },
   "dependencies": {
-    "@badtower/plugin-cordinary": "0.0.0-preview.0",
-    "@badtower/station-core": "0.0.0-preview.0",
+    "@badtower/plugin-cordinary": "0.1.0",
+    "@badtower/station-core": "0.1.0",
     "pactium": "1.0.0"
   },
   "devDependencies": {

@@ -7,6 +7,10 @@ workspace manifest, internal `@badtower/*` dependency pin,
 version is a source identifier, not a claim that a tag, image or hosted
 deployment exists.
 
+## [0.1.0] - 2026-12-31
+
+First public npm release of `badtower`, `@badtower/station-core`, and `@badtower/plugin-cordinary`, aligned with `pactium@1.0.0` under the Sublica open-source suite.
+
 ## [0.0.0-preview.0] - 2026-11-16
 
 The first recorded preview baseline. It is the state of the repository

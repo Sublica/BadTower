@@ -1,6 +1,6 @@
 {
   "name": "@badtower/station-core",
-  "version": "0.0.0-preview.0",
+  "version": "0.1.0",
   "private": false,
   "license": "AGPL-3.0-or-later",
   "type": "module",
