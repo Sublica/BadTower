@@ -1,4 +1,4 @@
-FROM node:24-bookworm-slim@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03 AS build
+FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS build
 WORKDIR /build/station
 COPY package.json package-lock.json* ./
 COPY packages/station-core/package.json packages/station-core/package.json
@@ -11,7 +11,7 @@ RUN npm run build && \
     WORKERD_BIN=$(node -e 'import("workerd").then((m) => process.stdout.write(String(m.default?.default ?? m.default)))') && \
     install -m 0755 "$WORKERD_BIN" /tmp/workerd-bin
 
-FROM node:24-bookworm-slim@sha256:3638d9a6fe4030bd716be989438248074489337ba3275657f93595428be4fc03
+FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214
 WORKDIR /app
 RUN groupadd -r station && useradd -r -g station station
 COPY --from=build /tmp/workerd-bin /usr/local/bin/workerd
