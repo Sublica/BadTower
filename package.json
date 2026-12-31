@@ -93,8 +93,8 @@
     "pactium": "1.0.0"
   },
   "devDependencies": {
-    "@cloudflare/vitest-pool-workers": "0.21.2",
-    "@types/node": "26.2.0",
+    "@cloudflare/vitest-pool-workers": "0.23.0",
+    "@types/node": "26.6.12",
     "dotenv": "16.3.1",
     "typescript": "7.0.2",
     "vitest": "4.1.10",
