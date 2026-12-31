@@ -352,62 +352,7 @@ export class MailboxStore {
    * the sequence was never assigned.
    */
   submit(handle: Uint8Array, body: Uint8Array): SubmitResult {
-    const meta = this.loadMeta();
-    if (meta.subject === null || meta.revoked || this.boundVia() === null) {
-      // Unrecorded transport cannot receive through either surface;
-      // the answer is the same shape as unbound or revoked.
-      return { outcome: "rejected", reason: "target-unavailable" };
-    }
-    const sql = this.ctx.storage.sql;
-    try {
-      return this.ctx.storage.transactionSync(() => {
-        // The allocator is lazily created here rather than at bind so
-        // mailboxes bound before it existed get the same non-reusing
-        // sequences.
-        sql.exec(
-          "CREATE TABLE IF NOT EXISTS alloc(id INTEGER PRIMARY KEY CHECK(id = 0), next INTEGER NOT NULL)",
-        );
-        const row = sql
-          .exec("SELECT next FROM alloc WHERE id = 0")
-          .toArray()[0] as { next: number } | undefined;
-        if (row !== undefined && (!Number.isSafeInteger(row.next) || row.next < 0)) throw new Error("corrupt mailbox allocator");
-        let seeded = 0;
-        let issued: number;
-        if (row === undefined) {
-          const live = (sql
-            .exec("SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM packet")
-            .toArray()[0] as { next: number }).next;
-          issued = Math.max(live, SEQUENCE_FLOOR);
-          sql.exec("INSERT INTO alloc(id, next) VALUES(0, ?)", issued + 1);
-          seeded = 1;
-        } else {
-          // A counter persisted below the floor predates the floor
-          // itself: raise it inside this transaction so the issued
-          // sequence — and every later one — stays above the
-          // pre-allocator epoch.
-          issued = Math.max(row.next, SEQUENCE_FLOOR);
-          if (!Number.isSafeInteger(issued + 1)) throw new Error("mailbox allocator exhausted");
-          sql.exec("UPDATE alloc SET next = ? WHERE id = 0", issued + 1);
-        }
-        sql.exec(
-          "INSERT INTO packet(seq, handle, body) VALUES(?, ?, ?)",
-          issued,
-          owned(handle),
-          owned(body),
-        );
-        if (sql.databaseSize > this.capacityBytes()) throw new CapacityExceeded();
-        this.meter()?.rowsRead("alloc", 1 + seeded);
-        this.meter()?.rowsWritten("alloc", 1);
-        this.meter()?.rowsWritten("submit", 1);
-        this.meter()?.observeStorage(sql.databaseSize);
-        return { outcome: "accepted" };
-      });
-    } catch (error) {
-      if (error instanceof CapacityExceeded || isStorageFull(error)) {
-        return { outcome: "transient", reason: "mailbox-full" };
-      }
-      throw error;
-    }
+    return this.submitBatch([{ handle, body }]);
   }
 
   /**
@@ -496,10 +441,6 @@ export class MailboxStore {
       }
     }
     if (items.length === 0) return { outcome: "accepted" };
-    if (items.length === 1) {
-      const only = items[0]!;
-      return this.submit(only.handle, only.body);
-    }
     const meta = this.loadMeta();
     if (meta.subject === null || meta.revoked || this.boundVia() === null) {
       return { outcome: "rejected", reason: "target-unavailable" };
@@ -510,24 +451,17 @@ export class MailboxStore {
         sql.exec(
           "CREATE TABLE IF NOT EXISTS alloc(id INTEGER PRIMARY KEY CHECK(id = 0), next INTEGER NOT NULL)",
         );
-        const row = sql
-          .exec("SELECT next FROM alloc WHERE id = 0")
-          .toArray()[0] as { next: number } | undefined;
-        if (row !== undefined && (!Number.isSafeInteger(row.next) || row.next < 0)) throw new Error("corrupt mailbox allocator");
-        let seeded = 0;
-        let base: number;
-        if (row === undefined) {
-          const live = (sql
-            .exec("SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM packet")
-            .toArray()[0] as { next: number }).next;
-          base = Math.max(live, SEQUENCE_FLOOR);
-          sql.exec("INSERT INTO alloc(id, next) VALUES(0, ?)", base + items.length);
-          seeded = 1;
-        } else {
-          base = Math.max(row.next, SEQUENCE_FLOOR);
-          if (!Number.isSafeInteger(base + items.length)) throw new Error("mailbox allocator exhausted");
-          sql.exec("UPDATE alloc SET next = ? WHERE id = 0", base + items.length);
+        const row = sql.exec("SELECT next FROM alloc WHERE id = 0").toArray()[0];
+        const seeded = row === undefined ? 1 : 0;
+        const next = (row ?? sql.exec("SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM packet").toArray()[0])?.["next"];
+        if (typeof next !== "number" || !Number.isSafeInteger(next) || next < 0) {
+          throw new Error("corrupt mailbox allocator");
         }
+        const base = Math.max(next, SEQUENCE_FLOOR);
+        const end = base + items.length;
+        if (!Number.isSafeInteger(end)) throw new Error("mailbox allocator exhausted");
+        if (row === undefined) sql.exec("INSERT INTO alloc(id, next) VALUES(0, ?)", end);
+        else sql.exec("UPDATE alloc SET next = ? WHERE id = 0", end);
         for (let i = 0; i < items.length; i += 1) {
           const item = items[i]!;
           sql.exec(

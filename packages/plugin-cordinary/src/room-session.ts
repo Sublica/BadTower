@@ -48,7 +48,12 @@ function decodeRoomAttachment(raw: unknown): RoomAttachment {
     throw new Error("corrupt room websocket attachment roomIdHex");
   }
   if (state === "awaiting-hello") {
-    return { state: "awaiting-hello", roomIdHex };
+    const caller = Reflect.get(raw, "callerMailboxIdHex");
+    if (caller === undefined) return { state, roomIdHex };
+    if (typeof caller !== "string" || !/^[0-9a-f]{32}$/u.test(caller)) {
+      throw new Error("corrupt room websocket caller");
+    }
+    return { state, roomIdHex, callerMailboxIdHex: caller };
   }
   if (state === "ready") {
     const lastAckSeq: unknown = Reflect.get(raw, "lastAckSeq");
@@ -70,7 +75,7 @@ function decodeRoomAttachment(raw: unknown): RoomAttachment {
 }
 
 type RoomAttachment =
-  | { state: "awaiting-hello"; roomIdHex: string }
+  | { state: "awaiting-hello"; roomIdHex: string; callerMailboxIdHex?: string }
   | { state: "ready"; roomIdHex: string; lastAckSeq: number; readOnly?: boolean };
 
 export interface CordinaryRoomDeps {
@@ -152,11 +157,12 @@ export class CordinaryRoom {
     }
   }
 
-  accept(): Response {
+  accept(callerMailboxIdHex?: string): Response {
     const [client, server] = createHibernatableWebSocketPair();
     this.deps.ctx.acceptWebSocket(server, [ROOM_SUBPROTOCOL]);
     server.serializeAttachment({
       state: "awaiting-hello",
+      ...(callerMailboxIdHex !== undefined ? { callerMailboxIdHex } : {}),
       roomIdHex: toHex(this.deps.roomId()),
     } satisfies RoomAttachment);
     return createWebSocketUpgradeResponse(client, ROOM_SUBPROTOCOL);
@@ -211,6 +217,7 @@ export class CordinaryRoom {
     }
     const admitted = await this.deps.store.admitHello({
       roomId: frame.roomId,
+      ...(att.callerMailboxIdHex !== undefined ? { callerMailboxIdHex: att.callerMailboxIdHex } : {}),
       epoch: frame.epoch,
       stateRoot: frame.stateRoot,
       blindToken: frame.blindToken,
@@ -228,6 +235,7 @@ export class CordinaryRoom {
     this.send(ws, {
       kind: "room_ready",
       roomId: frame.roomId,
+      ...(att.callerMailboxIdHex !== undefined ? { callerMailboxIdHex: att.callerMailboxIdHex } : {}),
       epoch: admitted.epoch,
       headHashes: admitted.headHashes,
       stateRoot: admitted.stateRoot,

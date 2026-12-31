@@ -942,17 +942,8 @@ async function cmdRoom({ flags, rest }) {
         if (syncRes.status !== 200) fail(`room sync failed before append with status ${syncRes.status}`);
         const sync = JSON.parse(syncRes.body.toString("utf8"));
         epoch ??= sync.info?.epoch ?? 0;
-        const headCommits = Array.isArray(sync.commits) ? sync.commits : [];
-        const maxCommitSeq = headCommits.reduce(
-          (max, c) => (typeof c?.seq === "number" ? Math.max(max, c.seq) : max),
-          -1,
-        );
-        seq ??=
-          maxCommitSeq >= 0
-            ? maxCommitSeq + 1
-            : headCommits.length === 0 && (!Array.isArray(sync.heads) || sync.heads.length === 0)
-              ? 0
-              : (sync.info?.nextSeq ?? 0);
+        // The room cursor is one-based on the delivery wire, zero-based in Pactium.
+        seq ??= Math.max(0, (sync.info?.nextSeq ?? 1) - 1);
         const rawRoot = sync.info?.stateRootHex ?? "0".repeat(64);
         stateRoot ??= ensureSha256Prefix("state-root", rawRoot);
         parentHashes ??= Array.isArray(sync.heads)

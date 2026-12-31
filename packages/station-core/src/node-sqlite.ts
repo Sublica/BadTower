@@ -16,14 +16,14 @@ import {
   PACTIUM_SCHEMA_VERSION,
   canonicalDecode,
   canonicalEncode,
+  canonicalString,
   cidForBytes,
   normalizeCanonicalValue,
   type PactiumCanonicalValue,
   type PactiumRecord,
 } from "pactium";
-import { BlindRoomStore } from "./blind-room.js";
+import { BlindRoomStore, type BlindRoomStoreOptions } from "./blind-room.js";
 import { parseBlockRefs, type BlindRoomStoragePort } from "./blind-room-storage.js";
-import type { StoreMeter } from "./store.js";
 
 export const PACTIUM_SQLITE_FILE = "pactium.sqlite" as const;
 
@@ -35,11 +35,8 @@ export interface NodeSqliteStorageOptions {
   readonly tablePrefix?: string;
 }
 
-export interface NodeSqliteBlindRoomStoreOptions extends NodeSqliteStorageOptions {
-  readonly capacityBytes?: () => number;
-  readonly meter?: StoreMeter;
-  readonly binaryTokenDomain?: Uint8Array;
-}
+export interface NodeSqliteBlindRoomStoreOptions extends NodeSqliteStorageOptions,
+  Partial<Omit<BlindRoomStoreOptions, "storage" | "databaseBytes">> {}
 
 const IDENTIFIER_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]{0,31}$/u;
 
@@ -83,6 +80,8 @@ export function createNodeSqliteStoragePort(
   }
 
   let db: DatabaseSync | null = null;
+  let readObject: ReturnType<DatabaseSync["prepare"]> | undefined;
+  let writeObject: ReturnType<DatabaseSync["prepare"]> | undefined;
   let closed = false;
   let lockTail: Promise<void> = Promise.resolve();
   const txContext = new AsyncLocalStorage<WriteTxContext>();
@@ -371,27 +370,25 @@ export function createNodeSqliteStoragePort(
     ): Promise<PactiumCanonicalValue> {
       return runSerialized(() => {
         const database = ensureDb();
-        const normalized = normalizeCanonicalValue(value);
-        const encoded = new TextDecoder().decode(canonicalEncode(normalized));
-        database
-          .prepare(
-            `INSERT INTO ${objectsTable} (scope, key, value_json, updated_at)
-             VALUES (?, ?, ?, ?)
-             ON CONFLICT(scope, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-          )
-          .run(scope, key, encoded, nowIso());
-        return canonicalDecode(encoded);
+        const encoded = canonicalString(value);
+        writeObject ??= database.prepare(
+          `INSERT INTO ${objectsTable} (scope, key, value_json, updated_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(scope, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+        );
+        writeObject.run(scope, key, encoded, nowIso());
+        return normalizeCanonicalValue(value);
       });
     },
 
     async getProtocolObject(scope: string, key: string, fallback: unknown = null): Promise<unknown> {
       return runSerialized(() => {
         const database = ensureDb();
-        const row = database
-          .prepare(`SELECT value_json FROM ${objectsTable} WHERE scope = ? AND key = ?`)
-          .get(scope, key) as { value_json: string } | undefined;
+        readObject ??= database.prepare(`SELECT value_json FROM ${objectsTable} WHERE scope = ? AND key = ?`);
+        const row = readObject.get(scope, key);
         if (!row) return fallback;
-        return canonicalDecode(row.value_json);
+        if (typeof row["value_json"] !== "string") throw new Error("invalid protocol object JSON");
+        return canonicalDecode(row["value_json"]);
       });
     },
 
@@ -479,12 +476,9 @@ export function createNodeSqliteBlindRoomStore(
 ): { store: BlindRoomStore; sqlitePath: string } {
   const port = createNodeSqliteStoragePort(options);
   const store = new BlindRoomStore({
+    ...options,
     storage: port,
     capacityBytes: options.capacityBytes ?? (() => 1_000_000_000),
-    ...(options.meter !== undefined ? { meter: options.meter } : {}),
-    ...(options.binaryTokenDomain !== undefined
-      ? { binaryTokenDomain: options.binaryTokenDomain }
-      : {}),
   });
   return { store, sqlitePath: port.sqlitePath };
 }

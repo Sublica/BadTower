@@ -4,9 +4,10 @@
  * is closed per type — an unknown, duplicate, unordered or wrongly-sized
  * member, or any trailing byte, rejects the whole frame.
  */
+import { MAX_PACKET_BYTES } from "@badtower/station-core";
 import { CborError, CborReader, CborWriter } from "./transport/cbor.js";
 
-export const MAX_PACKET_BYTES = 524288;
+export { MAX_PACKET_BYTES };
 export const MAX_FRAME_BYTES = MAX_PACKET_BYTES + 128;
 
 export type ClientFrame =

@@ -113,8 +113,10 @@ export class BlindRoom extends DurableObject<Env> {
     return id;
   }
 
-  override async fetch(_request: Request): Promise<Response> {
-    return this.timed("room_ws", () => this.room.accept());
+  override async fetch(request: Request): Promise<Response> {
+    const caller = request.headers.get("X-BadTower-Room-Caller");
+    if (!caller || !/^[0-9a-f]{32}$/u.test(caller)) return new Response(null, { status: 403 });
+    return this.timed("room_ws", () => this.room.accept(caller));
   }
 
   override async webSocketMessage(

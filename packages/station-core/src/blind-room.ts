@@ -15,6 +15,7 @@
  */
 import {
   ENVELOPE_DOMAINS,
+  MAX_ENVELOPE_SIGNATURES,
   ENVELOPE_VERSION_V1,
   PACTIUM_CRYPTO_SUITE,
   PACTIUM_SIGNATURE_ALGORITHM,
@@ -34,8 +35,8 @@ import {
   utf8Decode,
   utf8Encode,
   verifyMlDsa87,
+  validateProofPolicyConfig,
   verifyQuorumEnvelope,
-  verifySnapshotProof,
   type BlindCommit,
   type DagConsistencyResult,
   type EligibleSigner,
@@ -50,6 +51,10 @@ import {
 } from "pactium";
 import {
   createBlindRoomPactiumTracker,
+  EMPTY_DAG,
+  roomTransaction,
+  type SnapshotCheck,
+  type PersistedDagMeta,
   createDurableObjectSqliteStoragePort,
   type BlindRoomPactiumTracker,
   type BlindRoomStoragePort,
@@ -62,7 +67,7 @@ export const ROOM_ID_BYTES = 32;
 export const MAX_ROOM_PARENTS = 16;
 export const MAX_ROOM_EVENT_BYTES = 524_288;
 export const MAX_ROOM_SNAPSHOT_BYTES = 2_097_152;
-export const MAX_ENVELOPE_SIGNATURES = 64;
+export { MAX_ENVELOPE_SIGNATURES };
 export const ZERO_ROOT_32 = new Uint8Array(32);
 
 export const ENVELOPE_DOMAIN_SNAPSHOT_LEGACY = "pactium.snapshot.v1";
@@ -73,6 +78,9 @@ const D_DAG_EVENT_HASH = utf8Encode("PACTIUM-V1/DAG/EVENT\0");
 const D_SNAPSHOT_NEXT_STATE = utf8Encode("PACTIUM-V1/SNAPSHOT/NEXT-STATE-ROOT\0");
 const HEX_64 = /^[0-9a-f]{64}$/u;
 const SCOPE = "blind-room";
+const WIRE_SCOPE = "blind-room:wire";
+const DAG_META = "core:dag-meta";
+const SNAPSHOTS = "core:snapshot";
 const SEQ_SCOPE = "blind-room:seq";
 const META_KEY = "meta";
 const SNAPSHOT_KEY = "latest-snapshot";
@@ -82,9 +90,8 @@ const ANCHOR_PREFIX = "anchor:";
 const SURVIVING_ANCHORS_KEY = "surviving-compacted-anchors";
 const EPOCH_TX_PREFIX = "epoch-tx:";
 const MAX_SNAPSHOT_HEADER_CHAIN = 64;
-const MAX_ROOM_ENVELOPE_BYTES = 1_048_576;
+export const MAX_ROOM_ENVELOPE_BYTES = 1_048_576;
 const MAX_HISTORICAL_WRITE_TOKEN_KEYS = 32;
-const MAX_COMPACTED_PARENT_ANCHORS = 512;
 const CID_SHA256_RE = /^cid:sha256:([0-9a-f]{64})$/u;
 const SHA256_PREF_RE = /^sha256:([0-9a-f]{64})$/u;
 const ZERO_KEY_SHA256_HEX = bytesToHex(sha256Bytes(new Uint8Array(32)));
@@ -267,6 +274,17 @@ interface PersistedEventIndex {
   readonly coversAllPrior?: boolean;
 }
 
+interface WireMapping {
+  readonly commitHash: string;
+  readonly deliverySequence: number;
+  readonly parentHashesHex: string[];
+  readonly payloadCidHex: string;
+  readonly envelopeBlobCid?: string;
+  readonly envelopeByteLength?: number;
+  readonly coversAllPrior?: boolean;
+  readonly source: "binary" | "pactium";
+}
+
 interface PersistedSnapshotIndex {
   readonly epoch: number;
   readonly prevStateRootHex: string;
@@ -279,7 +297,35 @@ interface PersistedSnapshotIndex {
   readonly proofByteLength?: number;
 }
 
+function isRoomPolicy(raw: unknown): raw is ProofPolicyConfig {
+  return isPlainObject(raw) && raw["payloadMode"] === "blind_commitment" && raw["topologyMode"] === "hash_dag"
+    && typeof raw["policyId"] === "string" && isPlainObject(raw["quorumPolicy"])
+    && isPlainObject(raw["snapshotPolicy"]) && isPlainObject(raw["blindCommitment"]);
+}
+
+function isSnapshotIndex(raw: unknown): raw is PersistedSnapshotIndex {
+  return isPlainObject(raw) && isSafeNonNegativeInt(raw["epoch"])
+    && ["prevStateRootHex", "deltaMerkleRootHex", "nextStateRootHex", "snapshotCidHex"]
+      .every(k => typeof raw[k] === "string" && HEX_64.test(raw[k]))
+    && ["blobCid", "proofBlobCid"].every(k => typeof raw[k] === "string" && CID_SHA256_RE.test(raw[k]));
+}
+
+function isLegacyEvent(raw: unknown): raw is PersistedEventIndex {
+  return isPlainObject(raw) && isSafeNonNegativeInt(raw["epoch"]) && isSafeNonNegativeInt(raw["deliverySequence"])
+    && raw["deliverySequence"] > 0 && Array.isArray(raw["parentHashesHex"])
+    && raw["parentHashesHex"].every(h => typeof h === "string" && HEX_64.test(h))
+    && ["payloadCidHex", "eventHashHex", "stateRootHex"].every(k => typeof raw[k] === "string" && HEX_64.test(raw[k]))
+    && typeof raw["blobCid"] === "string" && CID_SHA256_RE.test(raw["blobCid"]);
+}
+
+interface RoomSnapshot {
+  readonly binary: PersistedSnapshotIndex;
+  readonly format: "pactium" | "binary";
+}
+
+// Sequence and frontier fields are hydrated from the DAG, never written to room config.
 interface PersistedRoomMeta {
+  readonly dagVersion?: number;
   readonly roomIdHex: string;
   readonly initialized: boolean;
   readonly revoked: boolean;
@@ -409,7 +455,7 @@ function defaultPolicy(
     input.snapshotPolicy?.maxDeltasBeforeCompaction ??
     existingPolicy?.snapshotPolicy?.maxDeltasBeforeCompaction;
   return createBlindCommitmentPolicy({
-    policyId: `blind-room:${roomIdHex.slice(0, 16)}`,
+    policyId: existingPolicy?.policyId ?? `blind-room:${roomIdHex}`,
     quorumPolicy,
     topologyMode: "hash_dag",
     blindCommitment: {
@@ -912,26 +958,7 @@ function checkSignerWindow(
   return { ok: true };
 }
 
-function stripSignerWindows(signer: EligibleSigner): EligibleSigner {
-  const copy: {
-    keyId: string;
-    alg: EligibleSigner["alg"];
-    pubkey: string;
-    roles?: readonly string[];
-  } = {
-    keyId: signer.keyId,
-    alg: signer.alg,
-    pubkey: signer.pubkey,
-  };
-  if (signer.roles !== undefined) copy.roles = signer.roles;
-  return copy;
-}
-
-/**
- * Validates snapshot quorum signer validity/revocation windows chronologically
- * using strict RFC3339 nanosecond comparison while retaining full configured
- * signer membership (`08a3741`) so `requireAllEntriesPinned=false` semantics stay intact.
- */
+/** Compatibility check for SDK callers. Snapshot commits use Pactium directly. */
 export function prepareChronologicalSnapshotPolicy(
   proof: SnapshotProof,
   policy: ProofPolicyConfig,
@@ -987,16 +1014,7 @@ export function prepareChronologicalSnapshotPolicy(
       };
     }
   }
-  return {
-    ok: true,
-    policy: {
-      ...policy,
-      quorumPolicy: {
-        ...policy.quorumPolicy,
-        eligibleSigners: policy.quorumPolicy.eligibleSigners.map(stripSignerWindows),
-      },
-    },
-  };
+  return { ok: true, policy };
 }
 
 function validateReplayTimestamp(
@@ -1194,10 +1212,11 @@ export class BlindRoomStore {
   private readonly enforceReplayWindow: boolean;
   private readonly maxClockSkewMs: number;
   private readonly nowMsFn: () => number;
-  private pactiumInstance: BlindRoomPactiumTracker | null = null;
-  private pactiumPolicyId: string | null = null;
+  private inTransaction = false;
+  private readonly options: BlindRoomStoreOptions;
 
   constructor(options: BlindRoomStoreOptions) {
+    this.options = options;
     this.storage = options.storage;
     this.capacityBytesFn = options.capacityBytes;
     this.databaseBytesFn = options.databaseBytes;
@@ -1245,17 +1264,83 @@ export class BlindRoomStore {
     await this.storage.initialize();
   }
 
+  private write<T>(operation: (room: BlindRoomStore) => Promise<T>): Promise<T> {
+    return roomTransaction(this.storage, (storage) => {
+      const room = new BlindRoomStore({ ...this.options, storage });
+      room.inTransaction = true;
+      return operation(room);
+    });
+  }
+
   private async loadMeta(): Promise<PersistedRoomMeta | null> {
     await this.ensureStorage();
     const raw = await this.storage.getProtocolObject(SCOPE, META_KEY, null);
     this.meter?.rowsRead("meta", raw === null ? 0 : 1);
-    return raw as PersistedRoomMeta | null;
+    if (raw === null) return null;
+    if (!isPlainObject(raw) || typeof raw["roomIdHex"] !== "string" || !HEX_64.test(raw["roomIdHex"])
+      || typeof raw["initialized"] !== "boolean" || typeof raw["revoked"] !== "boolean"
+      || !isSafeNonNegativeInt(raw["epoch"]) || typeof raw["stateRootHex"] !== "string"
+      || !HEX_64.test(raw["stateRootHex"]) || !isSafeNonNegativeInt(raw["trackedBlobBytes"])) {
+      throw new Error("corrupt room metadata");
+    }
+    const policy = raw["policy"];
+    if (policy !== null && !isRoomPolicy(policy)) throw new Error("corrupt room policy");
+    for (const field of ["writeTokenKeyHex", "epochAuthKeyHex"]) {
+      const key = raw[field];
+      if (key !== null && (typeof key !== "string" || !HEX_64.test(key))) throw new Error("corrupt room key");
+    }
+    const meta: PersistedRoomMeta = { ...raw, roomIdHex: raw["roomIdHex"], initialized: raw["initialized"], revoked: raw["revoked"],
+      epoch: raw["epoch"], stateRootHex: raw["stateRootHex"], trackedBlobBytes: raw["trackedBlobBytes"],
+      nextSeq: Number(raw["nextSeq"] ?? 1), headHashesHex: Array.isArray(raw["headHashesHex"]) ? raw["headHashesHex"].map(String) : [],
+      writeTokenKeyHex: typeof raw["writeTokenKeyHex"] === "string" ? raw["writeTokenKeyHex"] : null,
+      epochAuthKeyHex: typeof raw["epochAuthKeyHex"] === "string" ? raw["epochAuthKeyHex"] : null,
+      policy: policy === null ? null : validateProofPolicyConfig(policy),
+    };
+    if (meta.dagVersion === undefined) {
+      if (!this.inTransaction) return this.write(room => room.loadMeta());
+      await this.migrateRoom(meta);
+      return this.loadMeta();
+    }
+    if (meta.dagVersion !== 1) throw new Error("unsupported room DAG version");
+    const dag = meta.revoked ? EMPTY_DAG : await this.pactiumFor(meta).getDagMeta();
+    return {
+      ...meta, nextSeq: dag.nextSeq, firstSeq: dag.firstSeq, eventCount: dag.commitCount,
+      headHashesHex: await this.wireHeads(dag.heads),
+    };
   }
 
   private async saveMeta(meta: PersistedRoomMeta): Promise<void> {
-    await this.storage.putProtocolObject(SCOPE, META_KEY, meta);
+    const { nextSeq, firstSeq, eventCount, headHashesHex, ...config } = meta;
+    await this.storage.putProtocolObject(SCOPE, META_KEY, { ...config, dagVersion: 1 });
     this.meter?.rowsWritten("meta", 1);
     this.observeStorage(meta.trackedBlobBytes);
+  }
+
+  private async wireHash(hash: string): Promise<string> {
+    const mapped = await this.storage.getProtocolObject(WIRE_SCOPE, hash);
+    if (mapped === null && SHA256_PREF_RE.test(hash)) return hash.slice(7);
+    if (typeof mapped !== "string" || !HEX_64.test(mapped)) throw new Error("invalid wire hash mapping");
+    return mapped;
+  }
+
+  private async wireHeads(heads: readonly string[]): Promise<string[]> {
+    return (await Promise.all(heads.map(hash => this.wireHash(hash)))).sort();
+  }
+
+  private async indexWireEvent(hash: string, mapping: WireMapping): Promise<void> {
+    await this.storage.putProtocolObject(SCOPE, EVENT_PREFIX + hash, mapping);
+    await this.storage.putProtocolObject(WIRE_SCOPE, mapping.commitHash, hash);
+    await this.storage.putProtocolObject(SEQ_SCOPE, padSeq(mapping.deliverySequence), hash);
+  }
+
+  private async indexNative(commit: BlindCommit, deliverySequence: number, singleTip: boolean): Promise<void> {
+    const parents = await this.wireHeads(commit.parentHashes);
+    const payload = hexToBytes(commit.payloadCid.slice(11));
+    const hash = computeBinaryDagEventHash(commit.epoch, deliverySequence, parents.map(hexToBytes), payload);
+    await this.indexWireEvent(bytesToHex(hash), {
+      source: "pactium", commitHash: commit.commitHash, deliverySequence,
+      parentHashesHex: parents, payloadCidHex: bytesToHex(payload), coversAllPrior: singleTip,
+    });
   }
 
   private observeStorage(trackedBytes: number): void {
@@ -1277,12 +1362,9 @@ export class BlindRoomStore {
   }
 
   private pactiumFor(meta: PersistedRoomMeta): BlindRoomPactiumTracker {
-    const policy = meta.policy ?? defaultPolicy(meta.roomIdHex);
-    if (this.pactiumInstance === null || this.pactiumPolicyId !== policy.policyId) {
-      this.pactiumInstance = createBlindRoomPactiumTracker({ storage: this.storage, policy });
-      this.pactiumPolicyId = policy.policyId;
-    }
-    return this.pactiumInstance;
+    return createBlindRoomPactiumTracker({
+      storage: this.storage, roomIdHex: meta.roomIdHex, policy: meta.policy ?? defaultPolicy(meta.roomIdHex),
+    });
   }
 
   private verifyBinaryTokenWithKey(
@@ -1332,11 +1414,14 @@ export class BlindRoomStore {
    * station bearers from hijacking room policy (`Carbon P0-1`).
    */
   async configure(input: BlindRoomConfigInput): Promise<BlindRoomInfo> {
+    if (!this.inTransaction) return this.write(room => room.configure(input));
     if (input.roomId.length !== ROOM_ID_BYTES) {
       throw new Error("roomId must be 32 bytes");
     }
     const roomIdHex = bytesToHex(input.roomId);
     const existing = await this.loadMeta();
+    if (existing && existing.roomIdHex !== roomIdHex) throw new Error("room id mismatch");
+    if (!isSafeNonNegativeInt(input.epoch ?? 0)) throw new Error("invalid epoch");
     if (existing?.revoked) {
       throw new Error("room is revoked");
     }
@@ -1405,8 +1490,6 @@ export class BlindRoomStore {
             signedReplacePolicy = false;
 
             const hasMutationInCore =
-              core["writeTokenKeyHex"] !== undefined ||
-              core["epochAuthKeyHex"] !== undefined ||
               core["quorumPolicy"] !== undefined ||
               core["stateRootHex"] !== undefined ||
               core["snapshotPolicy"] !== undefined ||
@@ -1419,26 +1502,10 @@ export class BlindRoomStore {
                 "room reconfiguration unauthorized: non-idempotent policy/key change requires nextEpoch = prevEpoch + 1",
               );
             }
-            if (typeof core["writeTokenKeyHex"] === "string") {
-              if (!HEX_64.test(core["writeTokenKeyHex"]) || isAllZero(hexToBytes(core["writeTokenKeyHex"]))) {
-                throw new Error("room reconfiguration unauthorized: invalid signed writeTokenKeyHex");
-              }
-              if (input.writeTokenKey !== undefined && bytesToHex(input.writeTokenKey) !== core["writeTokenKeyHex"]) {
-                throw new Error("room reconfiguration unauthorized: writeTokenKeyHex disagrees with signed envelope");
-              }
-              signedWriteTokenKeyHex = core["writeTokenKeyHex"];
-            } else if (input.writeTokenKey !== undefined && bytesToHex(input.writeTokenKey) !== existing.writeTokenKeyHex) {
+            if (input.writeTokenKey !== undefined && bytesToHex(input.writeTokenKey) !== existing.writeTokenKeyHex) {
               throw new Error("room reconfiguration unauthorized: unsigned writeTokenKey override rejected");
             }
-            if (typeof core["epochAuthKeyHex"] === "string") {
-              if (!HEX_64.test(core["epochAuthKeyHex"]) || isAllZero(hexToBytes(core["epochAuthKeyHex"]))) {
-                throw new Error("room reconfiguration unauthorized: invalid signed epochAuthKeyHex");
-              }
-              if (input.epochAuthKey !== undefined && bytesToHex(input.epochAuthKey) !== core["epochAuthKeyHex"]) {
-                throw new Error("room reconfiguration unauthorized: epochAuthKeyHex disagrees with signed envelope");
-              }
-              signedEpochAuthKeyHex = core["epochAuthKeyHex"];
-            } else if (input.epochAuthKey !== undefined && bytesToHex(input.epochAuthKey) !== existing.epochAuthKeyHex) {
+            if (input.epochAuthKey !== undefined && bytesToHex(input.epochAuthKey) !== existing.epochAuthKeyHex) {
               throw new Error("room reconfiguration unauthorized: unsigned epochAuthKey override rejected");
             }
             if (core["quorumPolicy"] !== undefined) {
@@ -1493,18 +1560,6 @@ export class BlindRoomStore {
             }
           } else {
             signedEpoch = nextEp;
-            if (typeof core["writeTokenKeyHex"] === "string") {
-              if (!HEX_64.test(core["writeTokenKeyHex"]) || isAllZero(hexToBytes(core["writeTokenKeyHex"]))) {
-                throw new Error("room reconfiguration unauthorized: invalid signed writeTokenKeyHex");
-              }
-              if (signedWriteTokenKeyHex !== undefined && signedWriteTokenKeyHex !== core["writeTokenKeyHex"]) {
-                throw new Error("room reconfiguration unauthorized: writeTokenKeyHex disagrees with signed envelope");
-              }
-              signedWriteTokenKeyHex = core["writeTokenKeyHex"];
-            }
-            if (typeof core["epochAuthKeyHex"] === "string" && HEX_64.test(core["epochAuthKeyHex"])) {
-              signedEpochAuthKeyHex = core["epochAuthKeyHex"];
-            }
             if (core["quorumPolicy"] !== undefined) {
               const parsedQuorum = normalizeQuorumPolicyFromEnvelope(core["quorumPolicy"]);
               if (parsedQuorum === null) {
@@ -1523,7 +1578,6 @@ export class BlindRoomStore {
         }
       } else if (
         existing.ownerMailboxIdHex &&
-        input.callerMailboxIdHex &&
         existing.ownerMailboxIdHex !== input.callerMailboxIdHex &&
         input.isOperatorAdmin !== true
       ) {
@@ -1588,9 +1642,8 @@ export class BlindRoomStore {
       policy,
       trackedBlobBytes: existing?.trackedBlobBytes ?? 0,
     };
+    if (existing === null) await this.storage.putProtocolObject(DAG_META, roomIdHex, EMPTY_DAG);
     await this.saveMeta(nextMeta);
-    this.pactiumInstance = createBlindRoomPactiumTracker({ storage: this.storage, policy });
-    this.pactiumPolicyId = policy.policyId;
     return this.info();
   }
 
@@ -1613,18 +1666,34 @@ export class BlindRoomStore {
     | { ok: true; info: BlindRoomInfo; transition: EpochTransitionRecord }
     | { ok: false; failure: BlindRoomFailureClass; reason: string }
   > {
+    if (!this.inTransaction) return this.write(room => room.advanceEpoch(input));
+    return this.applyEpoch(input);
+  }
+
+  private async applyEpoch(
+    input: Parameters<BlindRoomStore["advanceEpoch"]>[0],
+    binary?: { payloadCidHex: string; parents: readonly string[] },
+  ): ReturnType<BlindRoomStore["advanceEpoch"]> {
     const meta = await this.loadMeta();
     if (meta === null || !meta.initialized || meta.revoked) {
       return { ok: false, failure: "invalid-request", reason: "room unavailable" };
     }
-    const envBytes =
-      input.envelope instanceof Uint8Array
-        ? input.envelope
-        : utf8Encode(JSON.stringify(input.envelope));
-    const parsedEnvelope =
-      input.envelope instanceof Uint8Array
-        ? parseStrictCanonicalJson(utf8Decode(input.envelope))
-        : input.envelope;
+    if (binary && input.envelope === undefined) {
+      if (meta.writeTokenKeyHex !== null || meta.policy?.blindCommitment?.requireQuorumOnEpochAdvance !== false
+          || meta.policy.quorumPolicy.eligibleSigners.length > 0) {
+        return { ok: false, failure: "invalid-proof", reason: "epoch advance requires quorum envelope" };
+      }
+      return this.publishEpoch(meta, { prevEpoch: meta.epoch, nextEpoch: meta.epoch + 1,
+        verifiedKeyIds: [], envelope: null });
+    }
+    const envBytes = input.envelope instanceof Uint8Array
+      ? input.envelope : utf8Encode(JSON.stringify(input.envelope));
+    let parsedEnvelope: unknown;
+    try {
+      parsedEnvelope = parseStrictCanonicalJson(utf8Decode(envBytes));
+    } catch {
+      return { ok: false, failure: "invalid-proof", reason: "invalid epoch envelope" };
+    }
     // R4-P0-01: Reject raw write-token keys anywhere in wrapper or core BEFORE
     // checking idempotent retry shortcut or persisting transition records.
     if (hasForbiddenPublicEnvelopeKey(parsedEnvelope)) {
@@ -1666,7 +1735,7 @@ export class BlindRoomStore {
     // P0-02: Allow idempotent retry when meta.epoch already equals nextEpoch
     // and the exact recorded envelope matches — verify ALL override fields
     // match the committed transition BEFORE taking the retry shortcut.
-    if (isIdempotentRetryCandidate) {
+    if (!binary && isIdempotentRetryCandidate) {
       const existingTx = (await this.storage.getProtocolObject(
         SCOPE,
         `${EPOCH_TX_PREFIX}${padSeq(meta.epoch)}`,
@@ -1769,48 +1838,43 @@ export class BlindRoomStore {
     if (input.nextEpoch !== undefined && input.nextEpoch !== core["nextEpoch"]) {
       return { ok: false, failure: "epoch-mismatch", reason: "nextEpoch disagrees with signed envelope" };
     }
-    // P0-01: Public epoch-transition envelopes MUST commit `nextWriteTokenKeyHash`
-    // (sha256:<64-hex>), NEVER raw `nextWriteTokenKeyHex` / `writeTokenKeyHex` / `epochAuthKeyHex`!
-    if (
-      "nextWriteTokenKeyHex" in core ||
-      "writeTokenKeyHex" in core ||
-      "nextEpochAuthKeyHex" in core ||
-      "epochAuthKeyHex" in core
-    ) {
-      return {
-        ok: false,
-        failure: "invalid-proof",
-        reason: "epoch transition envelope must never carry raw write-token or epoch auth keys",
-      };
-    }
-    const replayCheck = await this.checkAndRecordReplayNonce(verified.domain, core);
-    if (!replayCheck.ok) {
-      return { ok: false, failure: "invalid-proof", reason: replayCheck.reason };
-    }
-    const rawHash = typeof core["nextWriteTokenKeyHash"] === "string" ? core["nextWriteTokenKeyHash"] : null;
-    const hashMatch = rawHash !== null ? SHA256_PREF_RE.exec(rawHash) : null;
-    if (hashMatch === null || hashMatch[1] === ZERO_KEY_SHA256_HEX) {
-      return {
-        ok: false,
-        failure: "invalid-proof",
-        reason: "epoch transition requires valid non-zero nextWriteTokenKeyHash",
-      };
-    }
-    const rawNextWtk = typeof input.nextWriteTokenKeyHex === "string" ? input.nextWriteTokenKeyHex : null;
-    if (rawNextWtk === null || !HEX_64.test(rawNextWtk) || isAllZero(hexToBytes(rawNextWtk))) {
-      return {
-        ok: false,
-        failure: "invalid-request",
-        reason: "private nextWriteTokenKeyHex field required outside signed envelope",
-      };
-    }
-    const computedHashHex = bytesToHex(sha256Bytes(hexToBytes(rawNextWtk)));
-    if (computedHashHex !== hashMatch[1]) {
-      return {
-        ok: false,
-        failure: "invalid-proof",
-        reason: "private nextWriteTokenKeyHex hash disagrees with signed nextWriteTokenKeyHash",
-      };
+    let rawNextWtk: string | null = null;
+    if (binary) {
+      if (core["nextWriteTokenKeyHash"] !== undefined || meta.writeTokenKeyHex !== null) {
+        return { ok: false, failure: "epoch-mismatch", reason: "rotate keys via POST /v1/rooms/:id/epochs first" };
+      }
+      if (core["parentHashes"] !== undefined) {
+        const parents = core["parentHashes"];
+        if (!Array.isArray(parents) || !sameSortedStrings(
+          parents.map(h => String(h).replace(/^sha256:/u, "")).sort(), binary.parents,
+        )) return { ok: false, failure: "invalid-proof", reason: "epoch transition parentHashes mismatch" };
+      }
+    } else {
+      const rawHash = typeof core["nextWriteTokenKeyHash"] === "string" ? core["nextWriteTokenKeyHash"] : null;
+      const hashMatch = rawHash !== null ? SHA256_PREF_RE.exec(rawHash) : null;
+      if (hashMatch === null || hashMatch[1] === ZERO_KEY_SHA256_HEX) {
+        return {
+          ok: false,
+          failure: "invalid-proof",
+          reason: "epoch transition requires valid non-zero nextWriteTokenKeyHash",
+        };
+      }
+      rawNextWtk = typeof input.nextWriteTokenKeyHex === "string" ? input.nextWriteTokenKeyHex : null;
+      if (rawNextWtk === null || !HEX_64.test(rawNextWtk) || isAllZero(hexToBytes(rawNextWtk))) {
+        return {
+          ok: false,
+          failure: "invalid-request",
+          reason: "private nextWriteTokenKeyHex field required outside signed envelope",
+        };
+      }
+      const computedHashHex = bytesToHex(sha256Bytes(hexToBytes(rawNextWtk)));
+      if (computedHashHex !== hashMatch[1]) {
+        return {
+          ok: false,
+          failure: "invalid-proof",
+          reason: "private nextWriteTokenKeyHex hash disagrees with signed nextWriteTokenKeyHash",
+        };
+      }
     }
     // P0-02: Require payloadCid / keyBundleCid / epochAuthKeyHex to be bound inside
     // verified.core — NO unsigned HTTP body fallbacks!
@@ -1822,6 +1886,9 @@ export class BlindRoomStore {
       const c = normalizeCidString(core["payloadCid"]);
       if (c === null) {
         return { ok: false, failure: "invalid-proof", reason: "malformed payloadCid in epoch transition envelope" };
+      }
+      if (binary && c !== "cid:sha256:" + binary.payloadCidHex) {
+        return { ok: false, failure: "invalid-proof", reason: "epoch transition payloadCid mismatch" };
       }
       normalizedPayloadCid = c;
     }
@@ -1867,25 +1934,12 @@ export class BlindRoomStore {
       }
       nextPolicy = defaultPolicy(meta.roomIdHex, { quorumPolicy: normalized }, meta.policy ?? undefined);
     }
-    let nextEpochAuthKeyHex = meta.epochAuthKeyHex;
-    const rawSignedEak =
-      typeof core["nextEpochAuthKeyHex"] === "string"
-        ? core["nextEpochAuthKeyHex"]
-        : typeof core["epochAuthKeyHex"] === "string"
-          ? core["epochAuthKeyHex"]
-          : undefined;
-    if (rawSignedEak !== undefined) {
-      if (!HEX_64.test(rawSignedEak)) {
-        return { ok: false, failure: "invalid-proof", reason: "invalid epochAuthKeyHex in signed envelope" };
-      }
-      if (input.epochAuthKeyHex !== undefined && input.epochAuthKeyHex !== rawSignedEak) {
-        return { ok: false, failure: "invalid-proof", reason: "epochAuthKeyHex disagrees with signed envelope" };
-      }
-      nextEpochAuthKeyHex = rawSignedEak;
-    } else if (input.epochAuthKeyHex !== undefined && input.epochAuthKeyHex !== meta.epochAuthKeyHex) {
+    if (input.epochAuthKeyHex !== undefined && input.epochAuthKeyHex !== meta.epochAuthKeyHex) {
       return { ok: false, failure: "invalid-proof", reason: "unsigned epochAuthKeyHex override rejected" };
     }
 
+    const replayCheck = await this.checkAndRecordReplayNonce(verified.domain, core);
+    if (!replayCheck.ok) return { ok: false, failure: "invalid-proof", reason: replayCheck.reason };
     const nextEpoch = meta.epoch + 1;
     const nextHistoricalWriteTokenKeys = retainHistoricalWriteTokenKey(
       meta.historicalWriteTokenKeys,
@@ -1900,26 +1954,17 @@ export class BlindRoomStore {
       verifiedKeyIds: verified.verifiedKeyIds,
       envelope: publicEnvelope,
     };
-    await this.storage.putProtocolObject(
-      SCOPE,
-      `${EPOCH_TX_PREFIX}${padSeq(nextEpoch)}`,
-      transition,
-    );
-    this.meter?.rowsWritten("epoch", 1);
-
-    const updatedMeta: PersistedRoomMeta = {
-      ...meta,
-      epoch: nextEpoch,
-      writeTokenKeyHex: rawNextWtk,
-      historicalWriteTokenKeys: nextHistoricalWriteTokenKeys,
-      epochAuthKeyHex: nextEpochAuthKeyHex,
+    return this.publishEpoch({
+      ...meta, writeTokenKeyHex: rawNextWtk, historicalWriteTokenKeys: nextHistoricalWriteTokenKeys,
       policy: nextPolicy,
-    };
-    await this.saveMeta(updatedMeta);
-    if (nextPolicy !== null) {
-      this.pactiumInstance = createBlindRoomPactiumTracker({ storage: this.storage, policy: nextPolicy });
-      this.pactiumPolicyId = nextPolicy.policyId;
-    }
+    }, transition);
+  }
+
+  private async publishEpoch(meta: PersistedRoomMeta, transition: EpochTransitionRecord):
+    ReturnType<BlindRoomStore["advanceEpoch"]> {
+    await this.storage.putProtocolObject(SCOPE, EPOCH_TX_PREFIX + padSeq(transition.nextEpoch), transition);
+    this.meter?.rowsWritten("epoch", 1);
+    await this.saveMeta({ ...meta, epoch: transition.nextEpoch });
     return { ok: true, info: await this.info(), transition };
   }
 
@@ -1940,6 +1985,7 @@ export class BlindRoomStore {
     | { ok: true; epoch: number; headHashes: Uint8Array[]; stateRoot: Uint8Array; readOnly?: boolean }
     | { ok: false; failure: BlindRoomFailureClass; reason: string }
   > {
+    if (!this.inTransaction) return this.write(room => room.admitHello(input));
     if (input.roomId.length !== ROOM_ID_BYTES || input.stateRoot.length !== 32 || input.blindToken.length !== 32) {
       return { ok: false, failure: "invalid-request", reason: "invalid field sizes" };
     }
@@ -1953,22 +1999,15 @@ export class BlindRoomStore {
     }
     let readOnly = false;
     if (meta === null) {
-      const policy = defaultPolicy(roomIdHex);
-      meta = {
-        roomIdHex,
-        initialized: true,
-        revoked: false,
-        epoch: input.epoch,
-        stateRootHex: bytesToHex(input.stateRoot),
-        nextSeq: 1,
-        headHashesHex: [],
-        writeTokenKeyHex: null,
-        epochAuthKeyHex: null,
-        ownerMailboxIdHex: input.callerMailboxIdHex ?? null,
-        policy,
-        trackedBlobBytes: 0,
-      };
-      await this.saveMeta(meta);
+      if (!isSafeNonNegativeInt(input.epoch)) {
+        return { ok: false, failure: "invalid-request", reason: "invalid epoch" };
+      }
+      await this.configure({
+        roomId: input.roomId, epoch: input.epoch, stateRoot: input.stateRoot,
+        ...(input.callerMailboxIdHex !== undefined ? { callerMailboxIdHex: input.callerMailboxIdHex } : {}),
+      });
+      meta = await this.loadMeta();
+      if (!meta) throw new Error("room initialization failed");
     } else {
       if (meta.roomIdHex !== roomIdHex) {
         return { ok: false, failure: "invalid-request", reason: "room id mismatch" };
@@ -2032,6 +2071,7 @@ export class BlindRoomStore {
     encryptedEvent: Uint8Array;
     pactiumEnvelopeJson?: Uint8Array;
   }): Promise<BinaryAppendOutcome> {
+    if (!this.inTransaction) return this.write(room => room.appendBinaryEvent(input));
     if (
       input.blindToken.length !== 32 ||
       input.payloadCid.length !== 32 ||
@@ -2064,128 +2104,10 @@ export class BlindRoomStore {
     const payloadCidHex = bytesToHex(input.payloadCid);
     const incomingSortedParents = [...new Set(input.parentHashes.map(bytesToHex))].sort();
 
-    let nextWriteTokenKeyHex = meta.writeTokenKeyHex;
-    let nextEpochAuthKeyHex = meta.epochAuthKeyHex;
-    let nextPolicy = meta.policy;
-
-    if (epochAdvanced) {
-      const requireQuorum =
-        (meta.policy?.blindCommitment?.requireQuorumOnEpochAdvance ?? true) ||
-        (meta.policy?.quorumPolicy?.eligibleSigners.length ?? 0) > 0 ||
-        meta.writeTokenKeyHex !== null;
-      if (requireQuorum && input.pactiumEnvelopeJson === undefined) {
-        return {
-          ok: false,
-          failure: "invalid-proof",
-          reason: "epoch advance requires pactium.v1.epoch-transition quorum envelope",
-        };
-      }
-      if (input.pactiumEnvelopeJson !== undefined) {
-        const verified = verifyWrappedOrFlatEnvelope(
-          input.pactiumEnvelopeJson,
-          meta.policy?.quorumPolicy ?? null,
-          ENVELOPE_DOMAIN_EPOCH_TRANSITION,
-        );
-        if (!verified.ok) {
-          return { ok: false, failure: "invalid-proof", reason: verified.reason };
-        }
-        const core = verified.core;
-        if (core["roomId"] !== meta.roomIdHex) {
-          return { ok: false, failure: "invalid-proof", reason: "epoch transition roomId mismatch" };
-        }
-        if (core["prevEpoch"] !== meta.epoch || core["nextEpoch"] !== input.epoch) {
-          return { ok: false, failure: "invalid-proof", reason: "epoch transition prevEpoch/nextEpoch mismatch" };
-        }
-        if (core["payloadCid"] !== undefined) {
-          const expectedCid = String(core["payloadCid"]).replace(/^cid:sha256:/, "");
-          if (expectedCid !== payloadCidHex) {
-            return { ok: false, failure: "invalid-proof", reason: "epoch transition payloadCid mismatch" };
-          }
-        }
-        if (Array.isArray(core["parentHashes"])) {
-          const coreParents = core["parentHashes"]
-            .map((h) => String(h).replace(/^sha256:/, ""))
-            .sort();
-          if (!sameSortedStrings(coreParents, incomingSortedParents)) {
-            return { ok: false, failure: "invalid-proof", reason: "epoch transition parentHashes mismatch" };
-          }
-        }
-        if (
-          "nextWriteTokenKeyHex" in core ||
-          "writeTokenKeyHex" in core ||
-          "nextEpochAuthKeyHex" in core ||
-          "epochAuthKeyHex" in core
-        ) {
-          return {
-            ok: false,
-            failure: "invalid-proof",
-            reason: "epoch transition envelope must never carry raw write-token or epoch auth keys",
-          };
-        }
-        const replayCheck = await this.checkAndRecordReplayNonce(verified.domain, core);
-        if (!replayCheck.ok) {
-          return { ok: false, failure: "invalid-proof", reason: replayCheck.reason };
-        }
-        if (core["nextWriteTokenKeyHash"] !== undefined) {
-          return {
-            ok: false,
-            failure: "epoch-mismatch",
-            reason: "advance epoch via POST /v1/rooms/:id/epochs before appending rotated events",
-          };
-        }
-        if (meta.writeTokenKeyHex !== null) {
-          return {
-            ok: false,
-            failure: "invalid-proof",
-            reason: "epoch transition must commit nextWriteTokenKeyHash via POST /v1/rooms/:id/epochs",
-          };
-        }
-        const rawNextEak =
-          typeof core["nextEpochAuthKeyHex"] === "string"
-            ? core["nextEpochAuthKeyHex"]
-            : typeof core["epochAuthKeyHex"] === "string"
-              ? core["epochAuthKeyHex"]
-              : null;
-        if (rawNextEak !== null && HEX_64.test(rawNextEak)) {
-          nextEpochAuthKeyHex = rawNextEak;
-        }
-        const rawNextQuorum = core["nextQuorumPolicy"] ?? core["quorumPolicy"];
-        if (rawNextQuorum !== undefined) {
-          const normalized = normalizeQuorumPolicyFromEnvelope(rawNextQuorum);
-          if (normalized === null) {
-            return { ok: false, failure: "invalid-proof", reason: "invalid rotated nextQuorumPolicy" };
-          }
-          nextPolicy = defaultPolicy(
-            meta.roomIdHex,
-            { quorumPolicy: normalized },
-            meta.policy ?? undefined,
-          );
-        }
-      }
-
-      // Accept blind token derived from either prevEpoch writeTokenKey or the
-      // quorum-authorized nextWriteTokenKey for the transition frame.
-      const prevTokenOk = this.verifyBinaryTokenWithKey(
-        meta.roomIdHex,
-        meta.writeTokenKeyHex,
-        meta.epoch,
-        currentStateRoot,
-        input.blindToken,
-      );
-      const nextTokenOk = this.verifyBinaryTokenWithKey(
-        meta.roomIdHex,
-        nextWriteTokenKeyHex,
-        input.epoch,
-        currentStateRoot,
-        input.blindToken,
-      );
-      if (!prevTokenOk && !nextTokenOk) {
-        return { ok: false, failure: "invalid-blind-token", reason: "invalid epoch transition blind write token" };
-      }
-    } else {
-      if (!this.verifyBinaryToken(meta, input.epoch, currentStateRoot, input.blindToken)) {
-        return { ok: false, failure: "invalid-blind-token", reason: "invalid epoch blind write token" };
-      }
+    if (!this.verifyBinaryToken(meta, input.epoch, currentStateRoot, input.blindToken)) {
+      return { ok: false, failure: "invalid-blind-token", reason: "invalid epoch blind write token" };
+    }
+    if (!epochAdvanced) {
       if (input.pactiumEnvelopeJson !== undefined) {
         const verified = verifyWrappedOrFlatEnvelope(
           input.pactiumEnvelopeJson,
@@ -2232,8 +2154,8 @@ export class BlindRoomStore {
       parentSet.add(hex);
       const existsInHeads = meta.headHashesHex.includes(hex);
       if (!existsInHeads) {
-        const existsInEvents = (await this.getEventIndexByHash(hex)) !== null;
-        const existsInAnchors = existsInEvents || (await this.hasAnchor(hex));
+        const existsInEvents = (await this.getEventIndexByHash(meta, hex)) !== null;
+        const existsInAnchors = existsInEvents || (await this.anchorFor(meta, hex));
         if (!existsInAnchors) {
           return {
             ok: false,
@@ -2258,71 +2180,52 @@ export class BlindRoomStore {
     );
     const eventHashHex = bytesToHex(eventHash);
 
-    const blobRecord = await this.storage.putBlock(input.encryptedEvent, {
-      kind: "blind-room-event",
-    });
-    const blobCid = String(blobRecord["cid"]);
-    let envelopeBlobCid: string | undefined;
-    if (input.pactiumEnvelopeJson !== undefined) {
-      const envRec = await this.storage.putBlock(input.pactiumEnvelopeJson, {
-        kind: "blind-room-envelope",
-      });
-      envelopeBlobCid = String(envRec["cid"]);
-    }
-
-    const updatedHeads = meta.headHashesHex.filter((h) => !parentSet.has(h));
-    if (!updatedHeads.includes(eventHashHex)) updatedHeads.push(eventHashHex);
-    updatedHeads.sort();
-
     const sortedParentHex = [...parentSet].sort();
-    const eventIndex: PersistedEventIndex = {
-      deliverySequence,
-      eventHashHex,
-      epoch: input.epoch,
-      parentHashesHex: sortedParentHex,
-      payloadCidHex: bytesToHex(input.payloadCid),
-      blobCid,
-      blobByteLength: input.encryptedEvent.length,
-      stateRootHex: meta.stateRootHex,
-      coversAllPrior: updatedHeads.length === 1,
-      ...(envelopeBlobCid !== undefined
-        ? { envelopeBlobCid, envelopeByteLength: input.pactiumEnvelopeJson?.length ?? 0 }
-        : {}),
-    };
-    await this.storage.putProtocolObject(SCOPE, `${EVENT_PREFIX}${eventHashHex}`, eventIndex);
-    await this.storage.putProtocolObject(SEQ_SCOPE, padSeq(deliverySequence), eventHashHex);
-    this.meter?.rowsWritten("submit", 2);
-
-    const priorCount = meta.eventCount ?? (meta.nextSeq > 1 ? (await this.listEventKeys()).length - 1 : 0);
-    const nextFirstSeq = priorCount === 0 ? deliverySequence : (meta.firstSeq ?? 1);
-    const nextHistoricalWriteTokenKeys =
-      epochAdvanced && meta.writeTokenKeyHex !== null && nextWriteTokenKeyHex !== meta.writeTokenKeyHex
-        ? retainHistoricalWriteTokenKey(
-            meta.historicalWriteTokenKeys,
-            meta.epoch,
-            meta.writeTokenKeyHex,
-          )
-        : meta.historicalWriteTokenKeys;
-    const updatedMeta: PersistedRoomMeta = {
-      ...meta,
-      epoch: input.epoch,
-      nextSeq: deliverySequence + 1,
-      firstSeq: nextFirstSeq,
-      eventCount: Math.max(0, priorCount) + 1,
-      headHashesHex: updatedHeads,
-      writeTokenKeyHex: nextWriteTokenKeyHex,
-      ...(nextHistoricalWriteTokenKeys !== undefined
-        ? { historicalWriteTokenKeys: nextHistoricalWriteTokenKeys }
-        : {}),
-      epochAuthKeyHex: nextEpochAuthKeyHex,
-      policy: nextPolicy,
-      trackedBlobBytes: meta.trackedBlobBytes + addedBytes,
-    };
-    await this.saveMeta(updatedMeta);
-    if (nextPolicy !== null && nextPolicy !== meta.policy) {
-      this.pactiumInstance = createBlindRoomPactiumTracker({ storage: this.storage, policy: nextPolicy });
-      this.pactiumPolicyId = nextPolicy.policyId;
+    const blobCid = cidForBytes(input.encryptedEvent);
+    const commit = await this.mapBinaryCommit(meta, {
+      deliverySequence, eventHashHex, epoch: input.epoch, parentHashesHex: sortedParentHex,
+      payloadCidHex, blobCid, blobByteLength: input.encryptedEvent.length, stateRootHex: meta.stateRootHex,
+    });
+    let rejection: BinaryAppendOutcome | undefined;
+    const result = await this.pactiumFor(meta).appendBlindCommit({
+      commit, binary: true,
+      onBeforeCommit: async () => {
+        if (epochAdvanced) {
+          const advanced = await this.applyEpoch(
+            { envelope: input.pactiumEnvelopeJson, nextEpoch: input.epoch },
+            { payloadCidHex, parents: incomingSortedParents },
+          );
+          if (!advanced.ok) {
+            rejection = advanced;
+            return [{ protocol: "pactium.v1", layer: "blind-room", code: "epoch_rejected", severity: "error" }];
+          }
+        }
+        const blob = await this.storage.putBlock(input.encryptedEvent, { kind: "blind-room-event" });
+        const env = input.pactiumEnvelopeJson === undefined ? null :
+          await this.storage.putBlock(input.pactiumEnvelopeJson, { kind: "blind-room-envelope" });
+        const current = epochAdvanced ? await this.loadMeta() : meta;
+        if (!current) throw new Error("room vanished");
+        await this.saveMeta({
+          ...current, trackedBlobBytes: current.trackedBlobBytes +
+            (blob["existed"] ? 0 : input.encryptedEvent.length) +
+            (env && !env["existed"] ? input.pactiumEnvelopeJson?.length ?? 0 : 0),
+        });
+        return undefined;
+      },
+    });
+    if (rejection) return rejection;
+    if (!result.ok) {
+      return { ok: false, failure: "invalid-proof", reason: result.failures.map(f => f.code).join(", ") };
     }
+    await this.indexWireEvent(eventHashHex, {
+      source: "binary", deliverySequence, commitHash: commit.commitHash,
+      parentHashesHex: sortedParentHex, payloadCidHex, coversAllPrior: result.heads.length === 1,
+      ...(input.pactiumEnvelopeJson !== undefined ? {
+        envelopeBlobCid: cidForBytes(input.pactiumEnvelopeJson), envelopeByteLength: input.pactiumEnvelopeJson.length,
+      } : {}),
+    });
+    this.meter?.rowsWritten("submit", 3);
+    const updatedHeads = await this.wireHeads(result.heads);
 
     return {
       ok: true,
@@ -2359,6 +2262,7 @@ export class BlindRoomStore {
     encryptedSnapshot: Uint8Array;
     pactiumProofJson: Uint8Array;
   }): Promise<BinarySnapshotOutcome> {
+    if (!this.inTransaction) return this.write(room => room.commitBinarySnapshot(input));
     if (
       input.blindToken.length !== 32 ||
       input.prevStateRoot.length !== 32 ||
@@ -2394,28 +2298,15 @@ export class BlindRoomStore {
     } catch {
       return { ok: false, failure: "invalid-proof", reason: "snapshot proof is not valid canonical JSON" };
     }
-    if (!proofObj || typeof proofObj !== "object" || Array.isArray(proofObj)) {
-      return { ok: false, failure: "invalid-proof", reason: "snapshot proof must be a JSON object" };
+    if (!isPlainObject(proofObj) || hasForbiddenPublicEnvelopeKey(proofObj)) {
+      return { ok: false, failure: "invalid-proof", reason: "invalid public proof" };
     }
-    if (hasForbiddenPublicEnvelopeKey(proofObj)) return { ok: false, failure: "invalid-proof", reason: "forbidden private key field" };
-    const rec = proofObj as Record<string, unknown>;
-
-    const shouldPrune = meta.policy?.snapshotPolicy.pruneIntermediateDeltas ?? true;
-    const prevSnapIndex = (await this.storage.getProtocolObject(
-      SCOPE,
-      SNAPSHOT_KEY,
-      null,
-    )) as PersistedSnapshotIndex | null;
-
-    const addedBytes = input.encryptedSnapshot.length + input.pactiumProofJson.length;
-    if (!shouldPrune && !this.checkCapacity(meta, addedBytes)) {
-      return { ok: false, failure: "payload-too-large", reason: "room capacity exceeded" };
-    }
-    if (shouldPrune && addedBytes > this.capacityBytes()) {
-      return { ok: false, failure: "payload-too-large", reason: "room capacity exceeded" };
+    const rec = proofObj;
+    if ([rec["roomId"], rec["ledgerId"]].some(value => value !== undefined && value !== meta.roomIdHex)) {
+      return { ok: false, failure: "invalid-proof", reason: "snapshot room id mismatch" };
     }
 
-    const coveredPayloadCids = new Set<string>();
+    const coveredPayloadCids = new Map<string, number>();
     let headerEnvelope: unknown = undefined;
     let signedCompactedAnchors: string[] | null = null;
     const deltas = rec["deltas"];
@@ -2425,51 +2316,13 @@ export class BlindRoomStore {
       return { ok: false, failure: "invalid-proof", reason: "invalid snapshot proof or deltas" };
     }
 
-    // R4-P0-05: Perform ALL read-only proof verification BEFORE writing any
-    // blobs, calling `pactium.commitSnapshot()`, or mutating room metadata.
     if (fullProof) {
-      const cp = rec["checkpoint"] as Record<string, unknown> | undefined;
-      if (!cp || typeof cp !== "object" || Array.isArray(cp)) {
-        return { ok: false, failure: "invalid-proof", reason: "missing snapshot proof checkpoint" };
-      }
-      if (
-        cp["epoch"] !== input.epoch ||
-        cp["prevStateRoot"] !== `sha256:${bytesToHex(input.prevStateRoot)}` ||
-        cp["deltaMerkleRoot"] !== `sha256:${bytesToHex(input.deltaMerkleRoot)}` ||
-        cp["nextStateRoot"] !== `sha256:${bytesToHex(input.nextStateRoot)}` ||
-        cp["snapshotCid"] !== `cid:sha256:${bytesToHex(input.snapshotCid)}`
-      ) {
+      const cp = fullProof.proof.checkpoint;
+      if (cp.epoch !== input.epoch || cp.prevStateRoot !== "sha256:" + meta.stateRootHex ||
+          cp.deltaMerkleRoot !== "sha256:" + bytesToHex(input.deltaMerkleRoot) ||
+          cp.nextStateRoot !== "sha256:" + bytesToHex(input.nextStateRoot) ||
+          cp.snapshotCid !== "cid:sha256:" + bytesToHex(input.snapshotCid)) {
         return { ok: false, failure: "invalid-proof", reason: "snapshot proof checkpoint disagrees with frame fields" };
-      }
-      const policy = meta.policy ?? defaultPolicy(meta.roomIdHex);
-      const windowPrepared = prepareChronologicalSnapshotPolicy(
-        fullProof.proof,
-        policy,
-      );
-      if (!windowPrepared.ok) {
-        return {
-          ok: false,
-          failure: "invalid-proof",
-          reason: windowPrepared.failure.code,
-        };
-      }
-      const preVerify = verifySnapshotProof(
-        fullProof.proof,
-        windowPrepared.policy,
-        {
-          expectedPrevStateRoot: `sha256:${meta.stateRootHex}`,
-          deltas: fullProof.deltas,
-        },
-      );
-      if (!preVerify.ok) {
-        return {
-          ok: false,
-          failure: "invalid-proof",
-          reason: preVerify.failures.map((f) => f.code).join(", ") || "pactium snapshot proof rejected",
-        };
-      }
-      for (const d of fullProof.deltas) {
-        coveredPayloadCids.add(d.payloadCid.slice(11));
       }
     } else {
       // Binary SnapshotConsistencyProof verification
@@ -2496,7 +2349,8 @@ export class BlindRoomStore {
         const cid = parseByteArray32(item);
         if (!cid) return { ok: false, failure: "invalid-proof", reason: "invalid deltaCid entry" };
         deltaCids.push(cid);
-        coveredPayloadCids.add(bytesToHex(cid));
+        const hex = bytesToHex(cid);
+        coveredPayloadCids.set(hex, (coveredPayloadCids.get(hex) ?? 0) + 1);
       }
       const computedDeltaRoot = computeBinaryMerkleRoot(deltaCids);
       if (!constantTimeBytesEqual(computedDeltaRoot, input.deltaMerkleRoot)) {
@@ -2527,6 +2381,8 @@ export class BlindRoomStore {
         const expectedNextHex = bytesToHex(input.nextStateRoot);
         const expectedCidHex = bytesToHex(input.snapshotCid);
         if (
+          (verified.core["roomId"] !== undefined && verified.core["roomId"] !== meta.roomIdHex) ||
+          (verified.core["ledgerId"] !== undefined && verified.core["ledgerId"] !== meta.roomIdHex) ||
           verified.core["prevStateRoot"] !== expectedPrevHex ||
           verified.core["deltaMerkleRoot"] !== expectedDeltaHex ||
           verified.core["nextStateRoot"] !== expectedNextHex ||
@@ -2547,113 +2403,97 @@ export class BlindRoomStore {
       }
     }
 
+    const result = await this.publishSnapshot(meta, input, rec,
+      fullProof ? { ...fullProof, expectedPrevStateRoot: "sha256:" + meta.stateRootHex } : null,
+      coveredPayloadCids, signedCompactedAnchors, headerEnvelope);
+    if (!result.ok) return result;
+    const { prunedCommitHashes, ...outcome } = result;
+    return outcome;
+  }
+
+  private async publishSnapshot(
+    meta: PersistedRoomMeta,
+    input: StoredBinaryRoomSnapshot,
+    rec: Readonly<Record<string, unknown>>,
+    check: SnapshotCheck | null,
+    coveredPayloadCids = new Map<string, number>(),
+    signedCompactedAnchors: string[] | null = null,
+    headerEnvelope?: unknown,
+  ): Promise<
+    | (Extract<BinarySnapshotOutcome, { ok: true }> & { prunedCommitHashes: readonly string[] })
+    | (Extract<BinarySnapshotOutcome, { ok: false }> & { failures?: readonly PactiumVerificationFailure[] })
+  > {
+    const tracker = this.pactiumFor(meta);
+    if (!tracker.policy.snapshotPolicy.enabled) {
+      return { ok: false, failure: "invalid-proof", reason: "snapshot_policy_disabled" };
+    }
+    const shouldPrune = tracker.policy.snapshotPolicy.pruneIntermediateDeltas;
+    const addedBytes = input.encryptedSnapshot.length + input.pactiumProofJson.length;
+    if (input.encryptedSnapshot.length > MAX_ROOM_SNAPSHOT_BYTES || addedBytes > this.capacityBytes()
+        || (!shouldPrune && !this.checkCapacity(meta, addedBytes))) {
+      return { ok: false, failure: "payload-too-large", reason: "room capacity exceeded" };
+    }
+    const pruned = new Set<string>();
+    if (check) {
+      const cp = check.proof.checkpoint;
+      const foreign = [check.proof.prevLedgerHead, check.proof.nextLedgerHead].some(head =>
+        "ledgerId" in head && head.ledgerId !== meta.roomIdHex);
+      if (cp.ledgerId !== meta.roomIdHex || foreign || cp.epoch !== meta.epoch ||
+          cp.snapshotCid !== cidForBytes(input.encryptedSnapshot) || cp.snapshotBytes !== input.encryptedSnapshot.length) {
+        return { ok: false, failure: "invalid-proof", reason: "snapshot room, epoch or blob mismatch" };
+      }
+      const verified = await tracker.checkSnapshot(check);
+      if (!verified.ok) return {
+        ok: false, failure: "invalid-proof", reason: verified.failures.map(f => f.code).join(", "),
+        failures: verified.failures,
+      };
+      for (const hash of verified.prunedCommitHashes) pruned.add(hash);
+    }
+    const dag = await tracker.getDagMeta();
     const snapshotHeadHex = bytesToHex(input.snapshotCid);
-
-    // Safe causal pruning plan (Astra A-P0-04 + Carbon P0-3 + R2B-P0-04 + R4-P0-05):
-    // Classify covered vs remaining events FIRST without writing anchors or deleting
-    // anything, preflight the COMPLETE final enriched proof JSON (proof + bounded
-    // headerChain + compactedParentHashes <= MAX_ROOM_ENVELOPE_BYTES), commit
-    // Pactium + blobs + anchors + headerChain + latest-snapshot + meta ONLY AFTER
-    // preflight succeeds, and ONLY THEN delete covered delta keys and run GC!
-    let reclaimedTrackedBytes = 0;
-    const retainBlockCids = new Set<string>();
-    const remainingEvents: PersistedEventIndex[] = [];
-    const prunedEventIndices: PersistedEventIndex[] = [];
-    const toDeleteEventKeys: Array<{ key: string; seq: number }> = [];
-
-    const eventKeys = await this.listEventKeys();
-    for (const key of eventKeys) {
-      const idx = (await this.storage.getProtocolObject(
-        SCOPE,
-        key,
-        null,
-      )) as PersistedEventIndex | null;
-      if (idx === null) continue;
-      const isCovered = shouldPrune && coveredPayloadCids.has(idx.payloadCidHex);
-      if (isCovered) {
-        prunedEventIndices.push(idx);
-        reclaimedTrackedBytes +=
-          idx.blobByteLength ??
-          Number((await this.storage.getBlock(idx.blobCid))?.["byteLength"] ?? 0);
-        if (idx.envelopeBlobCid !== undefined) {
-          reclaimedTrackedBytes +=
-            idx.envelopeByteLength ??
-            Number((await this.storage.getBlock(idx.envelopeBlobCid))?.["byteLength"] ?? 0);
-        }
-        toDeleteEventKeys.push({ key, seq: idx.deliverySequence });
-      } else {
-        retainBlockCids.add(idx.blobCid);
-        if (idx.envelopeBlobCid !== undefined) retainBlockCids.add(idx.envelopeBlobCid);
-        remainingEvents.push(idx);
+    const commits = await tracker.listDagCommits(meta.roomIdHex);
+    const surviving = new Map<string, BlindCommit>();
+    const roots = new Map<string, number>();
+    const wire = new Map<string, { hash: string; mapping: WireMapping }>();
+    const referenced = new Set<string>();
+    let firstSeq = meta.nextSeq;
+    for (const commit of commits) {
+      const hash = await this.wireHash(commit.commitHash);
+      const mapping = await this.wireMapping(hash);
+      if (!mapping || mapping.commitHash !== commit.commitHash) throw new Error("missing commit wire mapping");
+      wire.set(commit.commitHash, { hash, mapping });
+      // Binary proofs identify occurrences of wire payloads, never every
+      // owner of a deduplicated CAS block. Full proofs use the causal plan.
+      const count = coveredPayloadCids.get(mapping.payloadCidHex) ?? 0;
+      if (!check && shouldPrune && count > 0 && mapping.source === "binary") {
+        pruned.add(commit.commitHash);
+        coveredPayloadCids.set(mapping.payloadCidHex, count - 1);
+      }
+      if (pruned.has(commit.commitHash)) continue;
+      surviving.set(commit.commitHash, commit);
+      firstSeq = Math.min(firstSeq, mapping.deliverySequence);
+      for (const parent of commit.parentHashes) referenced.add(parent);
+      roots.set(commit.payloadCid, commit.payloadBytes);
+      if (mapping.envelopeBlobCid) {
+        roots.set(mapping.envelopeBlobCid, mapping.envelopeByteLength ??
+          await this.blockSize(mapping.envelopeBlobCid));
       }
     }
-
-    // Preserve concurrent uncompacted branch tips alongside `snapshotHeadHex`.
-    const referencedByRemaining = new Set<string>();
-    let minRemainingSeq = meta.nextSeq;
-    for (const ev of remainingEvents) {
-      if (ev.deliverySequence < minRemainingSeq) minRemainingSeq = ev.deliverySequence;
-      for (const p of ev.parentHashesHex) referencedByRemaining.add(p);
-    }
-
-    // R4-P0-03: Maintain durable surviving-parent causal anchors independently
-    // of the 64-entry `headerChain` eviction window.
-    const existingSurvivingRaw = await this.storage.getProtocolObject(
-      SCOPE,
-      SURVIVING_ANCHORS_KEY,
-      null,
-    );
-    const existingSurvivingAnchors = Array.isArray(existingSurvivingRaw)
-      ? existingSurvivingRaw.filter((h): h is string => typeof h === "string" && HEX_64.test(h))
-      : [];
-    const nextSurvivingAnchorsSet = new Set<string>();
-    for (const anchorHash of existingSurvivingAnchors) {
-      if (referencedByRemaining.has(anchorHash)) {
-        nextSurvivingAnchorsSet.add(anchorHash);
+    const anchors = new Set(dag.compactedAnchors);
+    for (const hash of pruned) {
+      if (referenced.has(hash) && signedCompactedAnchors !== null &&
+          !signedCompactedAnchors.includes(await this.wireHash(hash))) {
+        return { ok: false, failure: "invalid-proof",
+          reason: "signed compactedParentHashes omits required surviving parent anchor" };
       }
+      anchors.add(hash);
     }
-
-    // Always retain 100% of pruned parents referenced by surviving events (P0-03)
-    // in station-local durable anchors; keep unattested local anchors strictly
-    // separate from cryptographically attested outgoing `compactedParentHashes`
-    // (R4-P0-03 / Round-6 Item #3).
-    const referencedByPruned = new Set<string>();
-    for (const ev of prunedEventIndices) {
-      for (const p of ev.parentHashesHex) referencedByPruned.add(p);
-    }
-    const localCompactedParentSet = new Set<string>();
-    const requiredSurvivingAnchors: string[] = [];
-    for (const ev of prunedEventIndices) {
-      if (referencedByRemaining.has(ev.eventHashHex)) {
-        requiredSurvivingAnchors.push(ev.eventHashHex);
-        localCompactedParentSet.add(ev.eventHashHex);
-        nextSurvivingAnchorsSet.add(ev.eventHashHex);
-      }
-    }
-    if (signedCompactedAnchors !== null) {
-      const signedSet = new Set(signedCompactedAnchors);
-      for (const reqHash of requiredSurvivingAnchors) {
-        if (!signedSet.has(reqHash)) {
-          return {
-            ok: false,
-            failure: "invalid-proof",
-            reason: "signed compactedParentHashes omits required surviving parent anchor",
-          };
-        }
-      }
-    }
-    for (const ev of prunedEventIndices) {
-      if (!referencedByPruned.has(ev.eventHashHex)) {
-        localCompactedParentSet.add(ev.eventHashHex);
-      }
-    }
-    for (const ev of prunedEventIndices) {
-      if (localCompactedParentSet.size >= MAX_COMPACTED_PARENT_ANCHORS) break;
-      localCompactedParentSet.add(ev.eventHashHex);
-    }
-    const compactedParentHashes = [...localCompactedParentSet].sort();
+    const snapshotAnchor = "sha256:" + snapshotHeadHex;
+    anchors.add(snapshotAnchor);
+    const heads = [...surviving.keys()].filter(hash => !referenced.has(hash));
+    if (!check || heads.length === 0) heads.push(snapshotAnchor);
+    heads.sort();
     const attestedCompactedParentHashes = signedCompactedAnchors ?? [];
-    const nextSurvivingAnchors = [...nextSurvivingAnchorsSet].sort();
 
     // Append lightweight signed SnapshotTransitionHeader (omitting `deltaCids`,
     // capped to MAX_SNAPSHOT_HEADER_CHAIN = 64) and preflight serialized byte
@@ -2706,120 +2546,50 @@ export class BlindRoomStore {
       };
     }
 
-    // R4-P0-05: Only commit Pactium state and persist blobs AFTER full proof
-    // verification, enrichment, and 1 MiB size preflight succeed.
-    if (fullProof) {
-      const res = await this.pactiumFor(meta).commitSnapshot({
-        proof: fullProof.proof,
-        deltas: fullProof.deltas,
-        expectedPrevStateRoot: `sha256:${meta.stateRootHex}`,
-      });
-      if (!res.ok) {
-        return {
-          ok: false,
-          failure: "invalid-proof",
-          reason: res.failures.map((f) => f.code).join(", ") || "pactium snapshot proof rejected",
-        };
+    const snapBlobCid = cidForBytes(input.encryptedSnapshot);
+    const proofBlobCid = cidForBytes(input.pactiumProofJson);
+    roots.set(snapBlobCid, input.encryptedSnapshot.length);
+    roots.set(proofBlobCid, input.pactiumProofJson.length);
+    for (const tx of await this.listEpochTransitions()) {
+      for (const cid of [tx.payloadCid, tx.keyBundleCid]) {
+        if (cid && !roots.has(cid) && await this.storage.hasBlock(cid)) roots.set(cid, await this.blockSize(cid));
       }
     }
-
-    const snapBlob = await this.storage.putBlock(input.encryptedSnapshot, {
-      kind: "blind-room-snapshot",
-    });
-    const proofBlob = await this.storage.putBlock(input.pactiumProofJson, {
-      kind: "blind-room-snapshot-proof",
-    });
-    const snapBlobCid = String(snapBlob["cid"]);
-    const proofBlobCid = String(proofBlob["cid"]);
-
-    const snapIndex: PersistedSnapshotIndex = {
-      epoch: input.epoch,
-      prevStateRootHex: bytesToHex(input.prevStateRoot),
-      deltaMerkleRootHex: bytesToHex(input.deltaMerkleRoot),
-      nextStateRootHex: bytesToHex(input.nextStateRoot),
-      snapshotCidHex: snapshotHeadHex,
-      blobCid: snapBlobCid,
-      blobByteLength: input.encryptedSnapshot.length,
-      proofBlobCid: proofBlobCid,
-      proofByteLength: input.pactiumProofJson.length,
+    const trackedBlobBytes = [...roots.values()].reduce((sum, size) => sum + size, 0);
+    if (trackedBlobBytes > this.capacityBytes()) {
+      return { ok: false, failure: "payload-too-large", reason: "room capacity exceeded" };
+    }
+    const nextStateRootHex = bytesToHex(input.nextStateRoot);
+    const snapshot: RoomSnapshot = {
+      format: check ? "pactium" : "binary",
+      binary: {
+        epoch: input.epoch, prevStateRootHex: bytesToHex(input.prevStateRoot),
+        deltaMerkleRootHex: bytesToHex(input.deltaMerkleRoot), nextStateRootHex,
+        snapshotCidHex: snapshotHeadHex, blobCid: snapBlobCid, blobByteLength: input.encryptedSnapshot.length,
+        proofBlobCid, proofByteLength: input.pactiumProofJson.length,
+      },
     };
-    retainBlockCids.add(snapIndex.blobCid);
-    retainBlockCids.add(snapIndex.proofBlobCid);
-    if (prevSnapIndex !== null) {
-      if (prevSnapIndex.blobCid !== snapIndex.blobCid) {
-        reclaimedTrackedBytes +=
-          prevSnapIndex.blobByteLength ??
-          Number((await this.storage.getBlock(prevSnapIndex.blobCid))?.["byteLength"] ?? 0);
-      }
-      if (prevSnapIndex.proofBlobCid !== snapIndex.proofBlobCid) {
-        reclaimedTrackedBytes +=
-          prevSnapIndex.proofByteLength ??
-          Number((await this.storage.getBlock(prevSnapIndex.proofBlobCid))?.["byteLength"] ?? 0);
-      }
-    }
-
-    const nextHeadSet = new Set<string>([snapshotHeadHex]);
-    for (const ev of remainingEvents) {
-      if (!referencedByRemaining.has(ev.eventHashHex)) {
-        nextHeadSet.add(ev.eventHashHex);
-      }
-    }
-    const nextHeadsHex = [...nextHeadSet].sort();
-    const nextTrackedBlobBytes =
-      Math.max(0, meta.trackedBlobBytes - reclaimedTrackedBytes) + addedBytes;
-    const updatedMeta: PersistedRoomMeta = {
-      ...meta,
-      stateRootHex: bytesToHex(input.nextStateRoot),
-      headHashesHex: nextHeadsHex,
-      firstSeq: remainingEvents.length > 0 ? minRemainingSeq : meta.nextSeq,
-      eventCount: remainingEvents.length,
-      trackedBlobBytes: nextTrackedBlobBytes,
-    };
-
-    // Publish durable snapshot anchor + compacted parent anchors + surviving
-    // anchor index, headerChain, latest-snapshot, and updated meta.
-    await this.storage.putProtocolObject(SCOPE, `${ANCHOR_PREFIX}${snapshotHeadHex}`, {
-      epoch: input.epoch,
-      nextStateRootHex: snapIndex.nextStateRootHex,
-    });
-    const anchorsToEnsure = new Set<string>([...compactedParentHashes, ...nextSurvivingAnchors]);
-    for (const anchorHash of anchorsToEnsure) {
-      await this.storage.putProtocolObject(SCOPE, `${ANCHOR_PREFIX}${anchorHash}`, {
-        epoch: input.epoch,
-        nextStateRootHex: snapIndex.nextStateRootHex,
-      });
-    }
-    await this.storage.putProtocolObject(SCOPE, SURVIVING_ANCHORS_KEY, nextSurvivingAnchors);
+    // Resources first, then the single current snapshot and frontier. Only
+    // remove old indices and sweep unreachable content after publication.
+    await this.storage.putBlock(input.encryptedSnapshot, { kind: "blind-room-snapshot" });
+    await this.storage.putBlock(input.pactiumProofJson, { kind: "blind-room-snapshot-proof" });
+    const previous = await this.putSnapshot(meta.roomIdHex, snapshot);
     await this.storage.putProtocolObject(SCOPE, SNAPSHOT_CHAIN_KEY, nextChain);
-    await this.storage.putProtocolObject(SCOPE, SNAPSHOT_KEY, snapIndex);
-    await this.saveMeta(updatedMeta);
-    this.meter?.rowsWritten("submit", 5 + anchorsToEnsure.size);
-
-    // Delete covered delta keys & run GC ONLY AFTER durable snapshot publication.
-    let prunedEvents = 0;
-    if (this.storage.deleteProtocolObject) {
-      for (const del of toDeleteEventKeys) {
-        await this.storage.deleteProtocolObject(SCOPE, del.key);
-        await this.storage.deleteProtocolObject(SEQ_SCOPE, padSeq(del.seq));
-        prunedEvents += 1;
-      }
+    await this.storage.putProtocolObject(DAG_META, meta.roomIdHex, {
+      ...dag, heads, firstSeq, commitCount: surviving.size, compactedAnchors: [...anchors].sort(),
+    } satisfies PersistedDagMeta);
+    await this.saveMeta({ ...meta, stateRootHex: nextStateRootHex, trackedBlobBytes });
+    if (previous) await this.storage.deleteProtocolObject?.(SNAPSHOTS, previous);
+    for (const hash of pruned) {
+      const entry = wire.get(hash);
+      if (!entry) throw new Error("missing pruned commit");
+      await this.storage.deleteProtocolObject?.("core:dag-commit:" + meta.roomIdHex, hash);
+      await this.storage.deleteProtocolObject?.(SCOPE, EVENT_PREFIX + entry.hash);
+      await this.storage.deleteProtocolObject?.(SEQ_SCOPE, padSeq(entry.mapping.deliverySequence));
     }
-    if (this.storage.collectGarbage) {
-      await this.storage.collectGarbage({
-        roots: [...retainBlockCids],
-        sweepKinds: [
-          "blind-room-event",
-          "blind-room-envelope",
-          "blind-room-snapshot",
-          "blind-room-snapshot-proof",
-        ],
-        dryRun: false,
-      });
-    }
-    if (this.storage.reclaimDatabasePages) {
-      await this.storage.reclaimDatabasePages();
-    }
-
+    await this.sweepRoom([...roots.keys()]);
+    this.meter?.rowsWritten("submit", 5);
+    const nextHeadsHex = await this.wireHeads(heads);
     return {
       ok: true,
       snapshot: {
@@ -2833,7 +2603,8 @@ export class BlindRoomStore {
       },
       heads: nextHeadsHex.map(hexToBytes),
       stateRoot: input.nextStateRoot.slice(),
-      prunedEvents,
+      prunedEvents: pruned.size,
+      prunedCommitHashes: [...pruned],
     };
   }
 
@@ -2862,70 +2633,65 @@ export class BlindRoomStore {
     }
 
     let snapshot: StoredBinaryRoomSnapshot | null = null;
-    const snapIndex = (await this.storage.getProtocolObject(
-      SCOPE,
-      SNAPSHOT_KEY,
-      null,
-    )) as PersistedSnapshotIndex | null;
+    const snapIndex = (await this.currentSnapshot(meta.roomIdHex))?.binary ?? null;
     if (snapIndex !== null && snapIndex.epoch >= input.fromEpoch) {
       const snapBlock = await this.storage.getBlock(snapIndex.blobCid);
       const proofBlock = await this.storage.getBlock(snapIndex.proofBlobCid);
-      if (snapBlock?.bytes && proofBlock?.bytes) {
-        let proofBytes = proofBlock.bytes;
-        const quorumPolicy = meta.policy?.quorumPolicy ?? null;
-        const headerChain = await this.getSnapshotHeaderChain();
-        const trimmedChain = headerChain.slice(-MAX_SNAPSHOT_HEADER_CHAIN);
-        const compactedParentHashes = attestedAnchorsFromChain(trimmedChain, quorumPolicy);
-        const parsedProof: unknown = JSON.parse(utf8Decode(proofBlock.bytes));
-        assertPublicRecord(parsedProof);
-        if (!parsedProof || typeof parsedProof !== "object" || Array.isArray(parsedProof)) {
-          throw new Error("corrupt snapshot proof JSON during sync enrichment");
-        }
-        const shouldRewriteProof =
-          trimmedChain.length > 1 ||
-          compactedParentHashes.length > 0 ||
-          "headerChain" in parsedProof ||
-          "compactedParentHashes" in parsedProof;
-        if (shouldRewriteProof) {
-          const enriched: Record<string, unknown> = { ...parsedProof };
-          // R4-P0-05: Always replace station-owned enrichment fields (`headerChain`
-          // and `compactedParentHashes`) with canonical attested station state —
-          // never allow caller-supplied `headerChain` or unattested anchors out.
-          let activeChain = trimmedChain;
-          const applyChain = (slice: readonly SnapshotTransitionHeaderRecord[]): Uint8Array => {
-            if (slice.length > 1) {
-              enriched["headerChain"] = slice;
-            } else {
-              delete enriched["headerChain"];
-            }
-            const anchors = attestedAnchorsFromChain(slice, quorumPolicy);
-            if (anchors.length > 0) {
-              enriched["compactedParentHashes"] = anchors;
-            } else {
-              delete enriched["compactedParentHashes"];
-            }
-            return utf8Encode(JSON.stringify(enriched));
-          };
-          let encoded = applyChain(activeChain);
-          while (encoded.length > MAX_ROOM_ENVELOPE_BYTES && activeChain.length > 1) {
-            activeChain = activeChain.slice(1);
-            encoded = applyChain(activeChain);
-          }
-          if (encoded.length > MAX_ROOM_ENVELOPE_BYTES) {
-            throw new Error("enriched snapshot proof exceeds 1 MiB bound during sync");
-          }
-          proofBytes = encoded;
-        }
-        snapshot = {
-          epoch: snapIndex.epoch,
-          prevStateRoot: hexToBytes(snapIndex.prevStateRootHex),
-          deltaMerkleRoot: hexToBytes(snapIndex.deltaMerkleRootHex),
-          nextStateRoot: hexToBytes(snapIndex.nextStateRootHex),
-          snapshotCid: hexToBytes(snapIndex.snapshotCidHex),
-          encryptedSnapshot: snapBlock.bytes,
-          pactiumProofJson: proofBytes,
-        };
+      if (!snapBlock?.bytes || !proofBlock?.bytes) throw new Error("missing stored snapshot resources");
+      let proofBytes = proofBlock.bytes;
+      const quorumPolicy = meta.policy?.quorumPolicy ?? null;
+      const headerChain = await this.getSnapshotHeaderChain();
+      const trimmedChain = headerChain.slice(-MAX_SNAPSHOT_HEADER_CHAIN);
+      const compactedParentHashes = attestedAnchorsFromChain(trimmedChain, quorumPolicy);
+      const parsedProof: unknown = JSON.parse(utf8Decode(proofBlock.bytes));
+      assertPublicRecord(parsedProof);
+      if (!parsedProof || typeof parsedProof !== "object" || Array.isArray(parsedProof)) {
+        throw new Error("corrupt snapshot proof JSON during sync enrichment");
       }
+      const shouldRewriteProof =
+        trimmedChain.length > 1 ||
+        compactedParentHashes.length > 0 ||
+        "headerChain" in parsedProof ||
+        "compactedParentHashes" in parsedProof;
+      if (shouldRewriteProof) {
+        const enriched: Record<string, unknown> = { ...parsedProof };
+        // R4-P0-05: Always replace station-owned enrichment fields (`headerChain`
+        // and `compactedParentHashes`) with canonical attested station state —
+        // never allow caller-supplied `headerChain` or unattested anchors out.
+        let activeChain = trimmedChain;
+        const applyChain = (slice: readonly SnapshotTransitionHeaderRecord[]): Uint8Array => {
+          if (slice.length > 1) {
+            enriched["headerChain"] = slice;
+          } else {
+            delete enriched["headerChain"];
+          }
+          const anchors = attestedAnchorsFromChain(slice, quorumPolicy);
+          if (anchors.length > 0) {
+            enriched["compactedParentHashes"] = anchors;
+          } else {
+            delete enriched["compactedParentHashes"];
+          }
+          return utf8Encode(JSON.stringify(enriched));
+        };
+        let encoded = applyChain(activeChain);
+        while (encoded.length > MAX_ROOM_ENVELOPE_BYTES && activeChain.length > 1) {
+          activeChain = activeChain.slice(1);
+          encoded = applyChain(activeChain);
+        }
+        if (encoded.length > MAX_ROOM_ENVELOPE_BYTES) {
+          throw new Error("enriched snapshot proof exceeds 1 MiB bound during sync");
+        }
+        proofBytes = encoded;
+      }
+      snapshot = {
+        epoch: snapIndex.epoch,
+        prevStateRoot: hexToBytes(snapIndex.prevStateRootHex),
+        deltaMerkleRoot: hexToBytes(snapIndex.deltaMerkleRootHex),
+        nextStateRoot: hexToBytes(snapIndex.nextStateRootHex),
+        snapshotCid: hexToBytes(snapIndex.snapshotCidHex),
+        encryptedSnapshot: snapBlock.bytes,
+        pactiumProofJson: proofBytes,
+      };
     }
 
     const knownHeadsHex = [...new Set(input.knownHeads.map(bytesToHex))].sort();
@@ -2955,7 +2721,7 @@ export class BlindRoomStore {
     const loadByHash = async (hashHex: string): Promise<PersistedEventIndex | null> => {
       const cached = nodeCache.get(hashHex);
       if (cached !== undefined) return cached;
-      const loaded = await this.getEventIndexByHash(hashHex);
+      const loaded = await this.getEventIndexByHash(meta, hashHex);
       rowsRead += 1;
       if (loaded !== null) nodeCache.set(hashHex, loaded);
       return loaded;
@@ -3032,7 +2798,7 @@ export class BlindRoomStore {
       const keys = await this.listEventKeys();
       const byHash = new Map<string, PersistedEventIndex>();
       for (const key of keys) {
-        const idx = (await this.storage.getProtocolObject(SCOPE, key, null)) as PersistedEventIndex | null;
+        const idx = await this.getEventIndexByHash(meta, key.slice(EVENT_PREFIX.length));
         rowsRead += 1;
         if (idx !== null) byHash.set(idx.eventHashHex, idx);
       }
@@ -3111,7 +2877,7 @@ export class BlindRoomStore {
     const events: StoredBinaryRoomEvent[] = [];
     for (const idx of delivered) {
       const blob = await this.storage.getBlock(idx.blobCid);
-      if (!blob?.bytes) continue;
+      if (!blob?.bytes) throw new Error("missing stored event payload");
       const envBlob = idx.envelopeBlobCid
         ? await this.storage.getBlock(idx.envelopeBlobCid)
         : null;
@@ -3157,6 +2923,7 @@ export class BlindRoomStore {
     heads: readonly string[];
     failures: readonly PactiumVerificationFailure[];
   }> {
+    if (!this.inTransaction) return this.write(room => room.appendPactiumCommit(input));
     const meta = await this.loadMeta();
     if (meta === null || !meta.initialized || meta.revoked) {
       return {
@@ -3167,6 +2934,13 @@ export class BlindRoomStore {
       };
     }
     if (!validBlindCommit(input.commit)) throw new Error("invalid public commit");
+    if (input.commit.ledgerId !== meta.roomIdHex || input.commit.epoch !== meta.epoch) {
+      return {
+        ok: false, commit: input.commit, heads: [],
+        failures: [{ protocol: "pactium.v1", layer: "blind-room", severity: "error",
+          code: input.commit.ledgerId !== meta.roomIdHex ? "room_id_mismatch" : "epoch_mismatch" }],
+      };
+    }
     const actualCid = cidForBytes(input.ciphertext);
     if (actualCid !== input.commit.payloadCid || input.ciphertext.byteLength !== input.commit.payloadBytes) {
       return {
@@ -3186,35 +2960,27 @@ export class BlindRoomStore {
     }
     const pactium = this.pactiumFor(meta);
     const authKey = input.epochAuthKey ?? (meta.epochAuthKeyHex ? hexToBytes(meta.epochAuthKeyHex) : undefined);
-    // Validate commit inside the serialized write lock BEFORE persisting the
-    // ciphertext blob, and re-read/update room metadata inside that same lock
-    // to eliminate lost updates under concurrent appends.
     const res = await pactium.appendBlindCommit({
       commit: input.commit,
       ...(authKey !== undefined ? { epochAuthKey: authKey } : {}),
       onBeforeCommit: async () => {
-        const freshMeta = await this.loadMeta();
-        if (freshMeta === null || !freshMeta.initialized || freshMeta.revoked) {
-          return [{ protocol: "pactium.v1", layer: "blind-room", code: "room_unavailable", severity: "error" }];
+        if (input.commit.seq !== meta.nextSeq - 1) {
+          return [{ protocol: "pactium.v1", layer: "blind-room", code: "sequence_mismatch", severity: "error" }];
         }
-        if (!this.checkCapacity(freshMeta, input.ciphertext.byteLength)) {
+        if (!this.checkCapacity(meta, input.ciphertext.byteLength)) {
           return [{ protocol: "pactium.v1", layer: "blind-room", code: "room_capacity_exceeded", severity: "error" }];
         }
-        await this.storage.putBlock(input.ciphertext, { kind: "blind-room-pactium-event" });
+        const blob = await this.storage.putBlock(input.ciphertext, { kind: "blind-room-pactium-event" });
+        await this.saveMeta({
+          ...meta, stateRootHex: input.commit.stateRoot.slice(7),
+          trackedBlobBytes: meta.trackedBlobBytes + (blob["existed"] ? 0 : input.ciphertext.byteLength),
+        });
         return undefined;
       },
-      onAfterCommit: async (_result, { existed }) => {
+      onAfterCommit: async (result, { existed }) => {
         if (existed) return;
-        const freshMeta = await this.loadMeta();
-        if (freshMeta === null) return;
-        const updatedMeta: PersistedRoomMeta = {
-          ...freshMeta,
-          epoch: Math.max(freshMeta.epoch, input.commit.epoch),
-          nextSeq: Math.max(freshMeta.nextSeq, input.commit.seq + 1),
-          trackedBlobBytes: freshMeta.trackedBlobBytes + input.ciphertext.byteLength,
-        };
-        await this.saveMeta(updatedMeta);
-        this.meter?.rowsWritten("submit", 1);
+        await this.indexNative(input.commit, meta.nextSeq, result.heads.length === 1);
+        this.meter?.rowsWritten("submit", 3);
       },
     });
     return res;
@@ -3234,6 +3000,7 @@ export class BlindRoomStore {
     prunedCommitHashes: readonly string[];
     failures: readonly PactiumVerificationFailure[];
   }> {
+    if (!this.inTransaction) return this.write(room => room.commitPactiumSnapshot(input));
     const meta = await this.loadMeta();
     if (meta === null || !meta.initialized || meta.revoked) {
       return {
@@ -3264,113 +3031,27 @@ export class BlindRoomStore {
         ],
       };
     }
-    const pactium = this.pactiumFor(meta);
-    const activePolicy = meta.policy ?? defaultPolicy(meta.roomIdHex);
-    const windowPrepared = prepareChronologicalSnapshotPolicy(
-      input.proof,
-      activePolicy,
-      input.now,
-    );
-    if (!windowPrepared.ok) {
-      return {
-        ok: false,
-        prunedCommitHashes: [],
-        failures: [windowPrepared.failure],
-      };
+    const cp = input.proof.checkpoint;
+    if (![cp.prevStateRoot, cp.deltaMerkleRoot, cp.nextStateRoot].every(h => SHA256_PREF_RE.test(h))) {
+      return { ok: false, prunedCommitHashes: [], failures: [
+        { protocol: "pactium.v1", layer: "snapshot", code: "invalid_snapshot", severity: "error" },
+      ] };
     }
-    const prevSnapshot = await pactium.getLatestSnapshot(meta.roomIdHex);
-    const shouldPrune = activePolicy.snapshotPolicy.pruneIntermediateDeltas;
-    if (!shouldPrune && !this.checkCapacity(meta, input.snapshotCiphertext.byteLength)) {
-      return {
-        ok: false,
-        prunedCommitHashes: [],
-        failures: [{ protocol: "pactium.v1", layer: "blind-room", code: "room_capacity_exceeded", severity: "error" }],
-      };
-    }
-    if (shouldPrune && input.snapshotCiphertext.byteLength > this.capacityBytes()) {
-      return {
-        ok: false,
-        prunedCommitHashes: [],
-        failures: [{ protocol: "pactium.v1", layer: "blind-room", code: "room_capacity_exceeded", severity: "error" }],
-      };
-    }
-    const commitsBefore = shouldPrune ? await pactium.listDagCommits(meta.roomIdHex) : [];
-    const bytesByHash = new Map<string, number>();
-    for (const c of commitsBefore) bytesByHash.set(c.commitHash, c.payloadBytes);
-
-    // Pre-verify snapshot proof with chronologically-validated signer windows
-    // (retaining full configured signer membership per 08a3741) BEFORE writing blob.
-    const precheckPactium = createBlindRoomPactiumTracker({
-      storage: this.storage,
-      policy: windowPrepared.policy,
-    });
-    const preVerify = verifySnapshotProof(input.proof, windowPrepared.policy, {
-      ...(input.deltas !== undefined ? { deltas: input.deltas } : {}),
-      ...(input.expectedPrevStateRoot !== undefined
-        ? { expectedPrevStateRoot: input.expectedPrevStateRoot }
-        : {}),
-      ...(input.now !== undefined ? { now: input.now } : {}),
-    });
-    if (!preVerify.ok) {
-      return {
-        ok: false,
-        prunedCommitHashes: [],
-        failures: preVerify.failures,
-      };
-    }
-
-    // Persist snapshot ciphertext blob BEFORE committing Pactium snapshot state (Astra A-P0-07).
-    const snapBlock = await this.storage.putBlock(input.snapshotCiphertext, {
-      kind: "blind-room-pactium-snapshot",
-    });
-    const res = await precheckPactium.commitSnapshot({
-      proof: input.proof,
-      ...(input.deltas !== undefined ? { deltas: input.deltas } : {}),
-      ...(input.expectedPrevStateRoot !== undefined
-        ? { expectedPrevStateRoot: input.expectedPrevStateRoot }
-        : {}),
-      ...(input.now !== undefined ? { now: input.now } : {}),
-    });
-    if (!res.ok) return res;
-    this.meter?.rowsWritten("submit", 1);
-
-    let reclaimedTrackedBytes = 0;
-    if (
-      prevSnapshot !== null &&
-      prevSnapshot.checkpoint.snapshotCid !== input.proof.checkpoint.snapshotCid
-    ) {
-      reclaimedTrackedBytes += prevSnapshot.checkpoint.snapshotBytes;
-    }
-    if (res.prunedCommitHashes.length > 0) {
-      for (const hash of res.prunedCommitHashes) {
-        reclaimedTrackedBytes += bytesByHash.get(hash) ?? 0;
-      }
-    }
-    if (
-      (res.prunedCommitHashes.length > 0 || prevSnapshot !== null) &&
-      this.storage.collectGarbage
-    ) {
-      const remainingCommits = await pactium.listDagCommits(meta.roomIdHex);
-      const retainCids = new Set<string>([String(snapBlock["cid"])]);
-      for (const c of remainingCommits) retainCids.add(c.payloadCid);
-      await this.storage.collectGarbage({
-        roots: [...retainCids],
-        sweepKinds: ["blind-room-pactium-event", "blind-room-pactium-snapshot"],
-        dryRun: false,
-      });
-      if (this.storage.reclaimDatabasePages) {
-        await this.storage.reclaimDatabasePages();
-      }
-    }
-
-    const updatedMeta: PersistedRoomMeta = {
-      ...meta,
-      trackedBlobBytes:
-        Math.max(0, meta.trackedBlobBytes - reclaimedTrackedBytes) +
-        input.snapshotCiphertext.byteLength,
+    const rec = { ...input.proof, ...(input.deltas ? { deltas: input.deltas } : {}) };
+    const result = await this.publishSnapshot(meta, {
+      epoch: cp.epoch, prevStateRoot: hexToBytes(cp.prevStateRoot.slice(7)),
+      deltaMerkleRoot: hexToBytes(cp.deltaMerkleRoot.slice(7)), nextStateRoot: hexToBytes(cp.nextStateRoot.slice(7)),
+      snapshotCid: hexToBytes(cp.snapshotCid.slice(11)), encryptedSnapshot: input.snapshotCiphertext,
+      pactiumProofJson: utf8Encode(JSON.stringify(rec)),
+    }, rec, input);
+    if (!result.ok) return {
+      ok: false, prunedCommitHashes: [], failures: result.failures ?? [{
+        protocol: "pactium.v1", layer: "snapshot", severity: "error",
+        code: result.failure === "payload-too-large" ? "room_capacity_exceeded" : "invalid_snapshot",
+        message: result.reason,
+      }],
     };
-    await this.saveMeta(updatedMeta);
-    return res;
+    return { ok: true, prunedCommitHashes: result.prunedCommitHashes, failures: [] };
   }
 
   async verifyPactiumDagConsistency(input: {
@@ -3381,11 +3062,27 @@ export class BlindRoomStore {
     if (meta === null) {
       return { ok: true, topologyMode: "hash_dag", heads: [], findings: [] };
     }
-    return this.pactiumFor(meta).verifyDagConsistency({
+    const tracker = this.pactiumFor(meta);
+    const dag = await tracker.getDagMeta();
+    const current = await this.currentSnapshot(meta.roomIdHex);
+    // Pactium verifies commit vertices. A published snapshot can also be a
+    // frontier anchor until its first child arrives.
+    const snapshotHash = current ? "sha256:" + current.binary.snapshotCidHex : null;
+    const anchor = snapshotHash && dag.heads.includes(snapshotHash) && dag.compactedAnchors.includes(snapshotHash)
+      ? snapshotHash : null;
+    const verified = await tracker.verifyDagConsistency({
       ledgerId: meta.roomIdHex,
-      ...(input.trustedHeadHashes !== undefined ? { trustedHeadHashes: input.trustedHeadHashes } : {}),
+      ...(input.trustedHeadHashes !== undefined
+        ? { trustedHeadHashes: input.trustedHeadHashes.filter(hash => hash !== anchor) } : {}),
       ...(input.expectedEpochRoots !== undefined ? { expectedEpochRoots: input.expectedEpochRoots } : {}),
     });
+    const heads = anchor ? [...verified.heads, anchor].sort() : verified.heads;
+    if (!sameSortedStrings(heads, dag.heads)) {
+      return { ...verified, ok: false, heads, findings: [...verified.findings, {
+        code: "dag_split_view_detected", message: "Stored frontier disagrees with room DAG.",
+      }] };
+    }
+    return { ...verified, heads };
   }
 
   async getBlob(cid: string): Promise<Uint8Array | null> {
@@ -3438,10 +3135,13 @@ export class BlindRoomStore {
   async getLatestPactiumSnapshot(): Promise<SnapshotProof | null> {
     const meta = await this.loadMeta();
     if (meta === null) return null;
-    const proof = await this.pactiumFor(meta).getLatestSnapshot(meta.roomIdHex);
-    if (proof !== null) {
-      assertPublicRecord(proof);
-      if (!validSnapshotProof(proof)) throw new Error("invalid stored snapshot proof");
+    const current = await this.currentSnapshot(meta.roomIdHex);
+    if (current?.format !== "pactium") return null;
+    const block = await this.storage.getBlock(current.binary.proofBlobCid);
+    if (!block?.bytes) throw new Error("missing snapshot proof");
+    const proof: unknown = parseStrictCanonicalJson(utf8Decode(block.bytes));
+    if (!validSnapshotProof(proof) || proof.checkpoint.ledgerId !== meta.roomIdHex) {
+      throw new Error("invalid stored snapshot proof");
     }
     return proof;
   }
@@ -3485,11 +3185,7 @@ export class BlindRoomStore {
     const keys = await this.listEventKeys();
     const out: BinaryRoomEventSummary[] = [];
     for (const key of keys) {
-      const idx = (await this.storage.getProtocolObject(
-        SCOPE,
-        key,
-        null,
-      )) as PersistedEventIndex | null;
+      const idx = await this.getEventIndexByHash(meta, key.slice(EVENT_PREFIX.length));
       if (idx !== null) {
         out.push({
           deliverySequence: idx.deliverySequence,
@@ -3507,12 +3203,8 @@ export class BlindRoomStore {
   }
 
   async getLatestBinarySnapshotMeta(): Promise<PersistedSnapshotIndex | null> {
-    await this.ensureStorage();
-    return (await this.storage.getProtocolObject(
-      SCOPE,
-      SNAPSHOT_KEY,
-      null,
-    )) as PersistedSnapshotIndex | null;
+    const meta = await this.loadMeta();
+    return meta ? (await this.currentSnapshot(meta.roomIdHex))?.binary ?? null : null;
   }
 
   async info(): Promise<BlindRoomInfo> {
@@ -3532,7 +3224,7 @@ export class BlindRoomStore {
       };
     }
     const eventCount = meta.eventCount ?? (await this.listEventKeys()).length;
-    const snap = await this.storage.getProtocolObject(SCOPE, SNAPSHOT_KEY, null);
+    const snap = await this.currentSnapshot(meta.roomIdHex);
     return {
       initialized: meta.initialized,
       revoked: meta.revoked,
@@ -3548,63 +3240,28 @@ export class BlindRoomStore {
   }
 
   async revoke(roomId?: Uint8Array): Promise<void> {
+    if (!this.inTransaction) return this.write(room => room.revoke(roomId));
     const existing = await this.loadMeta();
     const roomIdHex = existing?.roomIdHex ?? (roomId ? bytesToHex(roomId) : bytesToHex(ZERO_ROOT_32));
-    const keys = await this.listEventKeys();
-    for (const key of keys) {
-      if (this.storage.deleteProtocolObject) {
-        await this.storage.deleteProtocolObject(SCOPE, key);
+    if (roomId && (roomId.length !== ROOM_ID_BYTES || bytesToHex(roomId) !== roomIdHex)) {
+      throw new Error("room id mismatch");
+    }
+    const { listProtocolObjectKeys: list, deleteProtocolObject: remove } = this.storage;
+    if (!list || !remove) throw new Error("room revocation requires enumerable, deletable storage");
+    const scopes = [SCOPE, SEQ_SCOPE, WIRE_SCOPE, "core:dag-commit:" + roomIdHex];
+    for (const key of [roomIdHex, "blind-room:" + roomIdHex.slice(0, 16)]) {
+      for (const suffix of ["meta", "head", "node", "entry"]) scopes.push("ledger:" + key + ":" + suffix);
+    }
+    let deleted = 0;
+    for (const scope of [...scopes, SNAPSHOTS, "core:dag-child"]) {
+      for (const key of await list(scope)) {
+        if (!scopes.includes(scope) && !key.startsWith(roomIdHex + ":")) continue;
+        await remove(scope, key);
+        deleted++;
       }
     }
-    const anchorKeys = await this.listAnchorKeys();
-    for (const anchorKey of anchorKeys) {
-      if (this.storage.deleteProtocolObject) {
-        await this.storage.deleteProtocolObject(SCOPE, anchorKey);
-      }
-    }
-    const epochTxKeys = await this.listEpochTransitionKeys();
-    for (const epochTxKey of epochTxKeys) {
-      if (this.storage.deleteProtocolObject) {
-        await this.storage.deleteProtocolObject(SCOPE, epochTxKey);
-      }
-    }
-    const seqKeys = await this.listSeqKeys();
-    for (const seqKey of seqKeys) {
-      if (this.storage.deleteProtocolObject) {
-        await this.storage.deleteProtocolObject(SEQ_SCOPE, seqKey);
-      }
-    }
-    if (this.storage.deleteProtocolObject) {
-      await this.storage.deleteProtocolObject(SCOPE, SNAPSHOT_KEY);
-      await this.storage.deleteProtocolObject(SCOPE, SNAPSHOT_CHAIN_KEY);
-      await this.storage.deleteProtocolObject(SCOPE, SURVIVING_ANCHORS_KEY);
-      if (existing !== null && this.storage.listProtocolObjectKeys) {
-        const dagScope = `core:dag-commit:${existing.roomIdHex}`;
-        const dagKeys = await this.storage.listProtocolObjectKeys(dagScope);
-        for (const dagKey of dagKeys) {
-          await this.storage.deleteProtocolObject(dagScope, dagKey);
-        }
-        await this.storage.deleteProtocolObject("core:dag-meta", existing.roomIdHex);
-        await this.storage.deleteProtocolObject("core:snapshot", `${existing.roomIdHex}:latest`);
-      }
-    }
-    if (this.storage.collectGarbage) {
-      await this.storage.collectGarbage({
-        roots: [],
-        sweepKinds: [
-          "blind-room-event",
-          "blind-room-envelope",
-          "blind-room-snapshot",
-          "blind-room-snapshot-proof",
-          "blind-room-pactium-event",
-          "blind-room-pactium-snapshot",
-        ],
-        dryRun: false,
-      });
-    }
-    if (this.storage.reclaimDatabasePages) {
-      await this.storage.reclaimDatabasePages();
-    }
+    await remove(DAG_META, roomIdHex);
+    await remove("core:dag-compaction", roomIdHex);
     await this.saveMeta({
       roomIdHex,
       initialized: false,
@@ -3621,21 +3278,75 @@ export class BlindRoomStore {
       policy: null,
       trackedBlobBytes: 0,
     });
-    this.meter?.rowsWritten("revoke", keys.length + seqKeys.length + anchorKeys.length + 1);
+    await this.sweepRoom([]);
+    this.meter?.rowsWritten("revoke", deleted + 3);
   }
 
   async close(): Promise<void> {
     await this.storage.close();
   }
 
-  private async hasAnchor(hashHex: string): Promise<boolean> {
-    return (await this.storage.getProtocolObject(SCOPE, `${ANCHOR_PREFIX}${hashHex}`, null)) !== null;
+  private async sweepRoom(roots: string[]): Promise<void> {
+    await this.storage.collectGarbage?.({
+      roots, dryRun: false,
+      // Ownership boundary only. Reachability is global across these kinds.
+      sweepKinds: ["blind-room-event", "blind-room-envelope", "blind-room-snapshot",
+        "blind-room-snapshot-proof", "blind-room-pactium-event", "blind-room-pactium-snapshot"],
+    });
+    await this.storage.reclaimDatabasePages?.();
   }
 
-  private async listAnchorKeys(): Promise<string[]> {
-    if (!this.storage.listProtocolObjectKeys) return [];
-    const all = await this.storage.listProtocolObjectKeys(SCOPE);
-    return all.filter((k) => k.startsWith(ANCHOR_PREFIX));
+  private async blockSize(cid: string): Promise<number> {
+    const size = (await this.storage.getBlock(cid))?.["byteLength"];
+    if (!isSafeNonNegativeInt(size)) throw new Error("missing room block");
+    return size;
+  }
+
+  private async putSnapshot(id: string, snapshot: RoomSnapshot): Promise<string | null> {
+    const key = id + ":" + snapshot.binary.proofBlobCid;
+    const previous = await this.storage.getProtocolObject(SNAPSHOTS, id + ":latest");
+    await this.storage.putProtocolObject(SNAPSHOTS, key, snapshot);
+    await this.storage.putProtocolObject(SNAPSHOTS, id + ":latest", key);
+    return typeof previous === "string" && previous.startsWith(id + ":") && previous !== key ? previous : null;
+  }
+
+  private async currentSnapshot(id: string): Promise<RoomSnapshot | null> {
+    const key = await this.storage.getProtocolObject(SNAPSHOTS, id + ":latest");
+    if (key === null) return null;
+    if (typeof key !== "string" || !key.startsWith(id + ":")) throw new Error("invalid room snapshot reference");
+    const value = await this.storage.getProtocolObject(SNAPSHOTS, key);
+    if (!isPlainObject(value) || !isSnapshotIndex(value["binary"])
+        || (value["format"] !== "pactium" && value["format"] !== "binary")) {
+      throw new Error("invalid room snapshot index");
+    }
+    return { format: value["format"], binary: value["binary"] };
+  }
+
+  private async anchorFor(meta: PersistedRoomMeta, hex: string): Promise<string | null> {
+    const dag = await this.pactiumFor(meta).getDagMeta();
+    if (dag.compactedAnchors.includes("sha256:" + hex)) return "sha256:" + hex;
+    for (const hash of dag.compactedAnchors) if (await this.wireHash(hash) === hex) return hash;
+    return null;
+  }
+
+  private async mapBinaryCommit(meta: PersistedRoomMeta, event: PersistedEventIndex): Promise<BlindCommit> {
+    const parentHashes: string[] = [];
+    for (const hash of event.parentHashesHex) {
+      const parent = await this.wireMapping(hash);
+      const canonical = parent?.commitHash ?? await this.anchorFor(meta, hash);
+      if (!canonical) throw new Error("unknown binary parent");
+      parentHashes.push(canonical);
+    }
+    // A room may be initialized at a nonzero epoch. Represent that boundary
+    // as an anchor without inventing a genesis event on the external wire.
+    if (!parentHashes.length && (event.epoch !== 0 || event.deliverySequence !== 1)) {
+      parentHashes.push("sha256:" + meta.roomIdHex);
+    }
+    return createBlindCommit({
+      ledgerId: meta.roomIdHex, epoch: event.epoch, seq: event.deliverySequence - 1, parentHashes,
+      payloadCid: event.blobCid, payloadBytes: event.blobByteLength ?? await this.blockSize(event.blobCid),
+      stateRoot: "sha256:" + event.stateRootHex,
+    });
   }
 
   private async listEpochTransitionKeys(): Promise<string[]> {
@@ -3644,12 +3355,32 @@ export class BlindRoomStore {
     return all.filter((k) => k.startsWith(EPOCH_TX_PREFIX));
   }
 
-  private async getEventIndexByHash(hashHex: string): Promise<PersistedEventIndex | null> {
-    return (await this.storage.getProtocolObject(
-      SCOPE,
-      `${EVENT_PREFIX}${hashHex}`,
-      null,
-    )) as PersistedEventIndex | null;
+  private async wireMapping(hash: string): Promise<WireMapping | null> {
+    const raw = await this.storage.getProtocolObject(SCOPE, EVENT_PREFIX + hash);
+    if (raw === null) return null;
+    if (!isPlainObject(raw) || (raw["source"] !== "binary" && raw["source"] !== "pactium")
+      || typeof raw["commitHash"] !== "string" || !SHA256_PREF_RE.test(raw["commitHash"])
+      || !isSafeNonNegativeInt(raw["deliverySequence"]) || !Array.isArray(raw["parentHashesHex"])
+      || !raw["parentHashesHex"].every(h => typeof h === "string" && HEX_64.test(h))
+      || typeof raw["payloadCidHex"] !== "string" || !HEX_64.test(raw["payloadCidHex"])) {
+      throw new Error("invalid wire mapping");
+    }
+    return {
+      source: raw["source"], commitHash: raw["commitHash"], deliverySequence: raw["deliverySequence"],
+      parentHashesHex: raw["parentHashesHex"], payloadCidHex: raw["payloadCidHex"],
+      coversAllPrior: raw["coversAllPrior"] === true,
+      ...(typeof raw["envelopeBlobCid"] === "string" ? { envelopeBlobCid: raw["envelopeBlobCid"] } : {}),
+      ...(isSafeNonNegativeInt(raw["envelopeByteLength"]) ? { envelopeByteLength: raw["envelopeByteLength"] } : {}),
+    };
+  }
+
+  private async getEventIndexByHash(meta: PersistedRoomMeta, hash: string): Promise<PersistedEventIndex | null> {
+    const mapping = await this.wireMapping(hash);
+    if (!mapping) return null;
+    const commit = await this.pactiumFor(meta).getDagCommit(meta.roomIdHex, mapping.commitHash);
+    if (!commit || commit.ledgerId !== meta.roomIdHex) throw new Error("missing mapped room commit");
+    return { ...mapping, eventHashHex: hash, epoch: commit.epoch, stateRootHex: commit.stateRoot.slice(7),
+      blobCid: commit.payloadCid, blobByteLength: commit.payloadBytes };
   }
 
   private async listEventKeys(): Promise<string[]> {
@@ -3658,10 +3389,111 @@ export class BlindRoomStore {
     return all.filter((k) => k.startsWith(EVENT_PREFIX));
   }
 
-  private async listSeqKeys(): Promise<string[]> {
-    if (!this.storage.listProtocolObjectKeys) return [];
-    return this.storage.listProtocolObjectKeys(SEQ_SCOPE);
+  private async migrateRoom(meta: PersistedRoomMeta): Promise<void> {
+    const id = meta.roomIdHex;
+    const list = this.storage.listProtocolObjectKeys;
+    const remove = this.storage.deleteProtocolObject;
+    if (!list || !remove) throw new Error("legacy room migration requires enumerable, deletable storage");
+    const legacy = "blind-room:" + id.slice(0, 16);
+    if (legacy !== id) {
+      for (const part of ["meta", "entry", "node", "head"]) {
+        const old = "ledger:" + legacy + ":" + part;
+        const target = "ledger:" + id + ":" + part;
+        for (const key of await list(old)) {
+          const value = await this.storage.getProtocolObject(old, key);
+          if (await this.storage.getProtocolObject(target, key) !== null) throw new Error("ambiguous room ledger");
+          await this.storage.putProtocolObject(target, key, value);
+          await remove(old, key);
+        }
+      }
+    }
+    const tracker = this.pactiumFor(meta);
+    const dag = await tracker.getDagMeta();
+    const native = await tracker.listDagCommits(id);
+    const anchors = new Set(dag.compactedAnchors);
+    const retained = await this.storage.getProtocolObject(SCOPE, SURVIVING_ANCHORS_KEY);
+    if (Array.isArray(retained)) {
+      for (const hash of retained) {
+        if (typeof hash !== "string" || !HEX_64.test(hash)) throw new Error("invalid legacy anchor");
+        anchors.add("sha256:" + hash);
+      }
+    }
+    const events: PersistedEventIndex[] = [];
+    for (const key of await list(SCOPE)) {
+      if (key.startsWith(ANCHOR_PREFIX)) {
+        anchors.add("sha256:" + key.slice(ANCHOR_PREFIX.length));
+        await remove(SCOPE, key);
+      }
+      if (!key.startsWith(EVENT_PREFIX)) continue;
+      const raw = await this.storage.getProtocolObject(SCOPE, key);
+      if (!isLegacyEvent(raw) || EVENT_PREFIX + raw.eventHashHex !== key) throw new Error("corrupt legacy event");
+      events.push(raw);
+    }
+    await remove(SCOPE, SURVIVING_ANCHORS_KEY);
+    await remove("core:dag-compaction", id);
+    for (const key of await list(SEQ_SCOPE)) await remove(SEQ_SCOPE, key);
+    await this.storage.putProtocolObject(DAG_META, id, { ...dag, compactedAnchors: [...anchors] });
+    const used = new Set<number>();
+    for (const event of events.sort((a, b) => a.deliverySequence - b.deliverySequence)) {
+      const commit = await this.mapBinaryCommit(meta, event);
+      const result = await tracker.appendBlindCommit({ commit, binary: true });
+      if (!result.ok || used.has(event.deliverySequence)) throw new Error("invalid legacy room DAG");
+      used.add(event.deliverySequence);
+      await this.indexWireEvent(event.eventHashHex, {
+        source: "binary", commitHash: commit.commitHash, deliverySequence: event.deliverySequence,
+        payloadCidHex: event.payloadCidHex, parentHashesHex: event.parentHashesHex,
+        ...(event.envelopeBlobCid ? { envelopeBlobCid: event.envelopeBlobCid } : {}),
+      });
+    }
+    const updated = await tracker.getDagMeta();
+    let nextSeq = Math.max(meta.nextSeq, updated.nextSeq);
+    for (const commit of native) {
+      if (commit.ledgerId !== id) throw new Error("foreign legacy commit");
+      const seq = used.has(commit.seq + 1) ? nextSeq++ : commit.seq + 1;
+      used.add(seq);
+      await this.indexNative(commit, seq, false);
+    }
+    let stateRootHex = meta.stateRootHex;
+    const binary = await this.storage.getProtocolObject(SCOPE, SNAPSHOT_KEY);
+    const proof = await this.storage.getProtocolObject(SNAPSHOTS, id + ":latest");
+    if (binary !== null && !isSnapshotIndex(binary)) throw new Error("corrupt legacy binary snapshot");
+    if (proof !== null && (!validSnapshotProof(proof) || proof.checkpoint.ledgerId !== id)) {
+      throw new Error("corrupt legacy Pactium snapshot");
+    }
+    if (binary) {
+      const block = await this.storage.getBlock(binary.proofBlobCid);
+      if (!block?.bytes) throw new Error("missing legacy snapshot proof");
+      const decoded = parseStrictCanonicalJson(utf8Decode(block.bytes));
+      if (validSnapshotProof(decoded) && decoded.checkpoint.ledgerId !== id) throw new Error("foreign legacy snapshot");
+      await this.putSnapshot(id, { binary, format: validSnapshotProof(decoded) ? "pactium" : "binary" });
+      await remove(SCOPE, SNAPSHOT_KEY);
+    } else if (proof) {
+      const cp = proof.checkpoint;
+      const bytes = utf8Encode(JSON.stringify(proof));
+      await this.storage.putBlock(bytes, { kind: "blind-room-snapshot-proof" });
+      stateRootHex = cp.nextStateRoot.slice(7);
+      await this.putSnapshot(id, { format: "pactium", binary: {
+        epoch: cp.epoch, prevStateRootHex: cp.prevStateRoot.slice(7), nextStateRootHex: stateRootHex,
+        deltaMerkleRootHex: cp.deltaMerkleRoot.slice(7), snapshotCidHex: cp.snapshotCid.slice(11),
+        blobCid: cp.snapshotCid, blobByteLength: cp.snapshotBytes,
+        proofBlobCid: cidForBytes(bytes), proofByteLength: bytes.length,
+      } });
+    }
+    const heads = new Set(updated.heads);
+    const finalAnchors = new Set(updated.compactedAnchors);
+    if (binary) {
+      const hash = "sha256:" + binary.snapshotCidHex;
+      finalAnchors.add(hash);
+      if (meta.headHashesHex.includes(binary.snapshotCidHex)) heads.add(hash);
+    }
+    let firstSeq = nextSeq;
+    for (const seq of used) firstSeq = Math.min(firstSeq, seq);
+    await this.storage.putProtocolObject(DAG_META, id, {
+      ...updated, heads: [...heads].sort(), compactedAnchors: [...finalAnchors].sort(), nextSeq, firstSeq,
+    });
+    await this.saveMeta({ ...meta, stateRootHex });
   }
+
 }
 
 export interface BlindRoomDurableObjectStateLike {
@@ -3679,34 +3511,13 @@ export interface BlindRoomDurableObjectStateLike {
  */
 export function createDurableObjectBlindRoomStore(
   ctx: BlindRoomDurableObjectStateLike,
-  options: {
-    capacityBytes: () => number;
-    meter?: StoreMeter;
-    binaryTokenDomain?: Uint8Array;
-    tablePrefix?: string;
-    enforceReplayWindow?: boolean;
-    maxClockSkewMs?: number;
-    nowMs?: () => number;
-  },
+  options: Omit<BlindRoomStoreOptions, "storage" | "databaseBytes"> & { tablePrefix?: string },
 ): BlindRoomStore {
-  const storage = createDurableObjectSqliteStoragePort(ctx.storage, {
-    ...(options.tablePrefix !== undefined ? { tablePrefix: options.tablePrefix } : {}),
-  });
+  const { tablePrefix, ...policy } = options;
   return new BlindRoomStore({
-    storage,
-    capacityBytes: options.capacityBytes,
+    ...policy,
+    storage: createDurableObjectSqliteStoragePort(ctx.storage, tablePrefix === undefined ? {} : { tablePrefix }),
     databaseBytes: () => ctx.storage.sql.databaseSize,
-    ...(options.meter !== undefined ? { meter: options.meter } : {}),
-    ...(options.binaryTokenDomain !== undefined
-      ? { binaryTokenDomain: options.binaryTokenDomain }
-      : {}),
-    ...(options.enforceReplayWindow !== undefined
-      ? { enforceReplayWindow: options.enforceReplayWindow }
-      : {}),
-    ...(options.maxClockSkewMs !== undefined
-      ? { maxClockSkewMs: options.maxClockSkewMs }
-      : {}),
-    ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
   });
 }
 

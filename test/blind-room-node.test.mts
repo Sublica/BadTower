@@ -399,7 +399,7 @@ describe("BlindRoomStore on node:sqlite", () => {
       const k2 = generateMlDsa87KeyPair(new Uint8Array(32).fill(0x22));
       const k3 = generateMlDsa87KeyPair(new Uint8Array(32).fill(0x33));
       const eligibleSigners: EligibleSigner[] = [
-        { keyId: "alice", alg: PACTIUM_SIGNATURE_ALGORITHM, pubkey: encodeStandardBase64(k1.publicKey), roles: ["member"] },
+        { keyId: "alice", alg: PACTIUM_SIGNATURE_ALGORITHM, pubkey: encodeStandardBase64(k1.publicKey), roles: ["member"], revokedAt: "2026-06-01T00:00:00Z" },
         { keyId: "bob", alg: PACTIUM_SIGNATURE_ALGORITHM, pubkey: encodeStandardBase64(k2.publicKey), roles: ["member"] },
         { keyId: "carol", alg: PACTIUM_SIGNATURE_ALGORITHM, pubkey: encodeStandardBase64(k3.publicKey), roles: ["member"] },
       ];
@@ -527,6 +527,7 @@ describe("BlindRoomStore on node:sqlite", () => {
       const nextStateRoot = protocolHash("state.commit", { snapshotCid: snapCid });
 
       const validProof = createSnapshotProof({
+        createdAt: "2026-06-01T07:59:59.999999999+08:00",
         ledgerId: roomIdHex,
         epoch: 0,
         fromSeq: 0,
@@ -587,6 +588,14 @@ describe("BlindRoomStore on node:sqlite", () => {
       const privateProof = { ...validProof, metadata: { nextEpochAuthKeyHex: "synthetic" } };
       expect((await store.commitPactiumSnapshot({ proof: privateProof, snapshotCiphertext: snapCt, deltas })).ok).toBe(false);
 
+      const revoked = await store.commitPactiumSnapshot({
+        proof: validProof, snapshotCiphertext: snapCt, deltas, now: "2026-06-01T08:00:00+08:00",
+      });
+      expect(revoked.failures.map(f => f.code)).toContain("signer_revoked");
+      const foreign = { ...validProof, checkpoint: { ...validProof.checkpoint, ledgerId: "f".repeat(64) } };
+      expect((await store.commitPactiumSnapshot({ proof: foreign, snapshotCiphertext: snapCt, deltas })).ok).toBe(false);
+      expect(await store.getBlob(snapCid)).toBeNull();
+
       // Valid 2-of-3 snapshot accepted
       const snapRes = await store.commitPactiumSnapshot({
         proof: validProof,
@@ -596,6 +605,11 @@ describe("BlindRoomStore on node:sqlite", () => {
       });
       expect(snapRes.ok).toBe(true);
       expect((await store.getLatestPactiumSnapshot())?.checkpoint.snapshotCid).toBe(snapCid);
+      expect((await store.getLatestBinarySnapshotMeta())?.blobCid).toBe(snapCid);
+      expect((await store.info()).stateRootHex).toBe(nextStateRoot.slice(7));
+      const page = await store.syncBinary({ knownHeads: [], fromEpoch: 0, limit: 16 });
+      expect(page.snapshot?.encryptedSnapshot).toEqual(snapCt);
+      expect(page.events.map(e => e.deliverySequence)).toEqual([2]);
 
       // Verify 2-of-3 Shamir share split/combine works alongside blind room
       const split = splitSecret(epochSecret, { threshold: 2, totalShares: 3 });
@@ -1550,7 +1564,7 @@ describe("BlindRoomStore on node:sqlite", () => {
       const nextStateRoot = computeBinaryNextStateRoot(r0, deltaMerkleRoot, snapCid);
       // R6 Item #3: Unsigned snapshot proof MUST NOT emit unattested outgoing
       // `compactedParentHashes`, even when caller tries to smuggle them in,
-      // while station-local `surviving-compacted-anchors` STILL persists ev1!
+      // while the canonical DAG still anchors ev1!
       const validUnsignedProofJson = utf8Encode(
         JSON.stringify({
           prevStateRoot: [...r0],
@@ -1586,12 +1600,19 @@ describe("BlindRoomStore on node:sqlite", () => {
       const anchorTables = anchorDb
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%objects%'")
         .all() as Array<{ name: string }>;
-      const survivingRow = anchorDb
-        .prepare(`SELECT value_json FROM ${anchorTables[0]!.name} WHERE scope = ? AND key = ?`)
-        .get("blind-room", "surviving-compacted-anchors") as { value_json: string } | undefined;
+      const query = anchorDb.prepare(
+        `SELECT value_json FROM ${anchorTables[0]!.name} WHERE scope = ? AND key = ?`,
+      );
+      const survivingRow = query.get("core:dag-meta", bytesToHex(roomId));
+      const [survivor] = await store.listPactiumCommits();
+      const parentHash = survivor!.parentHashes[0]!;
+      expect(JSON.parse(String(survivingRow?.["value_json"]))).toMatchObject({
+        compactedAnchors: expect.arrayContaining([parentHash]),
+      });
+      expect(JSON.parse(String(query.get("blind-room:wire", parentHash)?.["value_json"])))
+        .toEqual(bytesToHex(ev1.event.eventHash));
+      expect(query.get("blind-room", "surviving-compacted-anchors")).toBeUndefined();
       anchorDb.close();
-      expect(survivingRow).toBeDefined();
-      expect(JSON.parse(survivingRow!.value_json)).toEqual([bytesToHex(ev1.event.eventHash)]);
 
       // R6 Item #3: Signed snapshot omitting a required surviving anchor MUST fail closed!
       const cid3 = new Uint8Array(32).fill(0x33);

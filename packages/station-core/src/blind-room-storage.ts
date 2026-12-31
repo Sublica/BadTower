@@ -769,18 +769,110 @@ const SCOPE_DAG_COMMIT = "core:dag-commit";
 const SCOPE_DAG_META = "core:dag-meta";
 const SCOPE_DAG_COMPACTION = "core:dag-compaction";
 const SCOPE_DAG_CHILD = "core:dag-child";
-const SCOPE_SNAPSHOT = "core:snapshot";
 
-interface PersistedDagMeta {
+export interface PersistedDagMeta {
   readonly commitCount: number;
   readonly heads: readonly string[];
-  readonly compactedAnchors?: readonly string[];
+  readonly compactedAnchors: readonly string[];
+  readonly nextSeq: number;
+  readonly firstSeq: number;
   readonly initialized: true;
+}
+
+export const EMPTY_DAG: PersistedDagMeta = {
+  commitCount: 0, heads: [], compactedAnchors: [], nextSeq: 1, firstSeq: 1, initialized: true,
+};
+
+export type SnapshotCheck = {
+  proof: SnapshotProof;
+  deltas?: readonly SnapshotDeltaEntry[];
+  expectedPrevStateRoot?: string;
+  now?: string;
+};
+
+// All room mutations take the storage lock once. Memory and Node already
+// roll back on throw. DO SQLite needs one synchronous publication boundary.
+export async function roomTransaction<T>(
+  storage: BlindRoomStoragePort,
+  task: (port: BlindRoomStoragePort) => Promise<T>,
+): Promise<T> {
+  await storage.initialize();
+  async function run(): Promise<T> {
+    if (!isSyncStorage(storage)) return task(storage);
+    const sql = storage;
+    const pending = new Map<string, Map<string, PactiumCanonicalValue | undefined>>();
+    const writes: Array<() => void> = [];
+    const cleanup: Array<() => Promise<unknown>> = [];
+    const stagedBlocks = new Set<string>();
+    function stage(scope: string, key: string, value: PactiumCanonicalValue | undefined): void {
+      let changes = pending.get(scope);
+      if (!changes) {
+        changes = new Map();
+        pending.set(scope, changes);
+      }
+      changes.set(key, value);
+      writes.push(() => {
+        if (value === undefined) sql.deleteProtocolObjectSync(scope, key);
+        else sql.putProtocolObjectSync(scope, key, value);
+      });
+    }
+    const result = await task({
+      ...sql,
+      async putBlock(value, opts) {
+        const bytes = value instanceof Uint8Array ? value : canonicalEncode(value);
+        const cid = cidForBytes(bytes);
+        const existed = stagedBlocks.has(cid) || await sql.hasBlock(cid);
+        if (!existed) {
+          stagedBlocks.add(cid);
+          writes.push(() => { sql.putBlockSync(value, opts); });
+        }
+        return { cid, byteLength: bytes.length, existed };
+      },
+      async putProtocolObject(scope, key, value) {
+        const normalized = normalizeCanonicalValue(value);
+        stage(scope, key, normalized);
+        return normalized;
+      },
+      async deleteProtocolObject(scope, key) { stage(scope, key, undefined); },
+      async getProtocolObject(scope, key, fallback = null) {
+        const changes = pending.get(scope);
+        if (!changes?.has(key)) return sql.getProtocolObjectSync(scope, key, fallback);
+        const value = changes.get(key);
+        return value === undefined ? fallback : value;
+      },
+      async listProtocolObjectKeys(scope) {
+        const keys = new Set(await sql.listProtocolObjectKeys?.(scope));
+        for (const [key, value] of pending.get(scope) ?? []) {
+          if (value === undefined) keys.delete(key);
+          else keys.add(key);
+        }
+        return [...keys].sort();
+      },
+      async collectGarbage(opts) {
+        if (sql.collectGarbage) cleanup.push(() => sql.collectGarbage!(opts));
+        return {};
+      },
+    });
+    sql.runTransactionSync(() => { for (const write of writes) write(); });
+    for (const sweep of cleanup) await sweep();
+    return result;
+  }
+  return storage.withWriteLock ? storage.withWriteLock(run) : run();
+}
+
+function isSyncStorage(storage: BlindRoomStoragePort): storage is DurableObjectSqliteStoragePort {
+  return "runTransactionSync" in storage && typeof storage.runTransactionSync === "function"
+    && "putBlockSync" in storage && typeof storage.putBlockSync === "function"
+    && "putProtocolObjectSync" in storage && typeof storage.putProtocolObjectSync === "function"
+    && "getProtocolObjectSync" in storage && typeof storage.getProtocolObjectSync === "function"
+    && "deleteProtocolObjectSync" in storage && typeof storage.deleteProtocolObjectSync === "function";
 }
 
 export interface BlindRoomPactiumTracker {
   readonly policy: ProofPolicyConfig;
+  getDagMeta(): Promise<PersistedDagMeta>;
   appendBlindCommit(input: {
+    binary?: boolean;
     commit: BlindCommit;
     epochAuthKey?: Uint8Array;
     onBeforeCommit?: () => Promise<readonly PactiumVerificationFailure[] | void>;
@@ -808,53 +900,27 @@ export interface BlindRoomPactiumTracker {
     trustedHeadHashes?: readonly string[];
     expectedEpochRoots?: Readonly<Record<string, string>>;
   }): Promise<DagConsistencyResult>;
-  commitSnapshot(input: {
-    proof: SnapshotProof;
-    deltas?: readonly SnapshotDeltaEntry[];
-    expectedPrevStateRoot?: string;
-    now?: string;
-  }): Promise<{
+  checkSnapshot(input: SnapshotCheck): Promise<{
     ok: boolean;
     prunedCommitHashes: readonly string[];
     failures: readonly PactiumVerificationFailure[];
   }>;
-  getLatestSnapshot(ledgerId: string): Promise<SnapshotProof | null>;
 }
 
 export function createBlindRoomPactiumTracker(options: {
   readonly storage: BlindRoomStoragePort;
+  readonly roomIdHex: string;
   readonly policy?: ProofPolicyConfig | undefined;
 }): BlindRoomPactiumTracker {
   const storage = options.storage;
   const policy = options.policy
     ? validateProofPolicyConfig(options.policy)
     : createStructuredFactPolicy();
-  const ledgerKey = policy.policyId;
+  const ledgerKey = options.roomIdHex;
   const SCOPE_META = `ledger:${ledgerKey}:meta`;
   const SCOPE_ENTRY = `ledger:${ledgerKey}:entry`;
   const SCOPE_NODE = `ledger:${ledgerKey}:node`;
   const SCOPE_HEAD = `ledger:${ledgerKey}:head`;
-
-  let laneTail: Promise<void> = Promise.resolve();
-
-  async function runInLane<T>(task: () => T | Promise<T>): Promise<T> {
-    let release!: () => void;
-    const next = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const prev = laneTail;
-    laneTail = prev.then(() => next);
-    await prev;
-    try {
-      await storage.initialize();
-      if (storage.withWriteLock) {
-        return await storage.withWriteLock(task);
-      }
-      return await task();
-    } finally {
-      release();
-    }
-  }
 
   const missing = Symbol("absent");
 
@@ -909,8 +975,7 @@ export function createBlindRoomPactiumTracker(options: {
     return { meta, size, rootHash, range };
   }
 
-  async function readLedgerHead(): Promise<PactiumLedgerHead> {
-    const { meta, size, rootHash } = await readLedgerMetadata();
+  function ledgerHead({ meta, size, rootHash }: Awaited<ReturnType<typeof readLedgerMetadata>>): PactiumLedgerHead {
     return {
       protocol: PACTIUM_PROTOCOL,
       schema: PACTIUM_SCHEMA_VERSION,
@@ -938,8 +1003,9 @@ export function createBlindRoomPactiumTracker(options: {
     fact: PactiumRecord,
     timestamp: string,
   ): Promise<{ head: PactiumLedgerHead; inclusionProof: LedgerInclusionProof }> {
-    const previousHead = await readLedgerHead();
-    const { range } = await readLedgerMetadata();
+    const metadata = await readLedgerMetadata();
+    const previousHead = ledgerHead(metadata);
+    const { range } = metadata;
     const index = range.size;
     const leafPayload = normalizeCanonicalValue({
       protocol: PACTIUM_PROTOCOL,
@@ -1023,64 +1089,44 @@ export function createBlindRoomPactiumTracker(options: {
 
   async function loadDagMeta(ledgerId: string): Promise<PersistedDagMeta> {
     const raw = await storage.getProtocolObject(SCOPE_DAG_META, ledgerId, null);
-    if (raw && typeof raw === "object") {
-      const rec = asRecord(raw);
-      if (rec["initialized"] === true && Array.isArray(rec["heads"])) {
-        const metaAnchors = Array.isArray(rec["compactedAnchors"])
-          ? rec["compactedAnchors"].map(String)
-          : [];
-        const compactedAnchors =
-          metaAnchors.length > 0 ? metaAnchors : await loadCompactionAnchors(ledgerId);
-        return {
-          commitCount: Math.max(0, Number(rec["commitCount"] ?? 0)),
-          heads: rec["heads"].map(String),
-          compactedAnchors,
-          initialized: true,
-        };
-      }
-    }
-    const persistedAnchors = await loadCompactionAnchors(ledgerId);
-    const existing = await loadDagCommitsMap(ledgerId);
-    if (existing.size === 0) {
+    if (isPlainObject(raw) && raw["initialized"] === true && Array.isArray(raw["heads"])
+      && typeof raw["nextSeq"] === "number" && typeof raw["firstSeq"] === "number"
+      && typeof raw["commitCount"] === "number" && Array.isArray(raw["compactedAnchors"])) {
       return {
-        commitCount: 0,
-        heads: [],
-        compactedAnchors: persistedAnchors,
         initialized: true,
+        heads: raw["heads"].map(String),
+        compactedAnchors: raw["compactedAnchors"].map(String),
+        nextSeq: raw["nextSeq"],
+        firstSeq: raw["firstSeq"],
+        commitCount: raw["commitCount"],
       };
     }
-    const dagStatus = verifyDagGraph({
-      commits: [...existing.values()],
-      topologyMode: policy.topologyMode,
-      compactedAncestorHashes: persistedAnchors,
+    const legacy = asRecord(raw);
+    const compactedAnchors = new Set(await loadCompactionAnchors(ledgerId));
+    for (const hash of asArray(legacy["compactedAnchors"])) compactedAnchors.add(String(hash));
+    const commits = [...(await loadDagCommitsMap(ledgerId)).values()];
+    const status = verifyDagGraph({
+      commits, topologyMode: policy.topologyMode, compactedAncestorHashes: compactedAnchors,
     });
-    const hydrated: PersistedDagMeta = {
-      commitCount: existing.size,
-      heads: [...dagStatus.heads],
-      compactedAnchors: persistedAnchors,
-      initialized: true,
+    let nextSeq = 1;
+    let firstSeq = Number.MAX_SAFE_INTEGER;
+    for (const commit of commits) {
+      nextSeq = Math.max(nextSeq, commit.seq + 2);
+      firstSeq = Math.min(firstSeq, commit.seq + 1);
+    }
+    return {
+      initialized: true, commitCount: commits.length, heads: status.heads,
+      compactedAnchors: [...compactedAnchors], nextSeq, firstSeq: Math.min(firstSeq, nextSeq),
     };
-    await storage.putProtocolObject(SCOPE_DAG_META, ledgerId, hydrated);
-    return hydrated;
-  }
-
-  function isSyncTransactionalStorage(
-    candidate: BlindRoomStoragePort,
-  ): candidate is DurableObjectSqliteStoragePort {
-    return (
-      "runTransactionSync" in candidate &&
-      typeof candidate.runTransactionSync === "function" &&
-      "putProtocolObjectSync" in candidate &&
-      typeof candidate.putProtocolObjectSync === "function" &&
-      "deleteProtocolObjectSync" in candidate &&
-      typeof candidate.deleteProtocolObjectSync === "function"
-    );
   }
 
   return {
     policy,
 
+    getDagMeta: () => loadDagMeta(ledgerKey),
+
     async appendBlindCommit(input: {
+      binary?: boolean;
       commit: BlindCommit;
       epochAuthKey?: Uint8Array;
       onBeforeCommit?: () => Promise<readonly PactiumVerificationFailure[] | void>;
@@ -1101,138 +1147,150 @@ export function createBlindRoomPactiumTracker(options: {
         heads: readonly string[];
         failures: readonly PactiumVerificationFailure[];
       };
-      return runInLane(async () => {
-        const { commit, epochAuthKey } = input;
-        const ledgerId = String(commit?.ledgerId ?? "");
-        const dagMeta = await loadDagMeta(ledgerId);
-        const commitScope = `${SCOPE_DAG_COMMIT}:${ledgerId}`;
+      const { commit, epochAuthKey } = input;
+      const ledgerId = ledgerKey;
+      if (commit.ledgerId !== ledgerId) throw new Error("commit room id mismatch");
+      const dagMeta = await loadDagMeta(ledgerId);
+      const commitScope = `${SCOPE_DAG_COMMIT}:${ledgerId}`;
 
-        const lookupMap = new Map<string, BlindCommit>();
-        const selfRaw =
-          commit && typeof commit.commitHash === "string" && commit.commitHash
-            ? await storage.getProtocolObject(commitScope, commit.commitHash, null)
-            : null;
-        const alreadyExists = Boolean(selfRaw && typeof selfRaw === "object");
-        if (alreadyExists) {
-          const selfCommit = selfRaw as BlindCommit;
-          lookupMap.set(selfCommit.commitHash, selfCommit);
+      const lookupMap = new Map<string, BlindCommit>();
+      const selfRaw =
+        commit && typeof commit.commitHash === "string" && commit.commitHash
+          ? await storage.getProtocolObject(commitScope, commit.commitHash, null)
+          : null;
+      const alreadyExists = Boolean(selfRaw && typeof selfRaw === "object");
+      if (alreadyExists) {
+        const selfCommit = selfRaw as BlindCommit;
+        lookupMap.set(selfCommit.commitHash, selfCommit);
+      }
+
+      const declaredParents = Array.isArray(commit?.parentHashes) ? commit.parentHashes : [];
+      for (const parentHash of declaredParents) {
+        if (typeof parentHash !== "string" || !parentHash || lookupMap.has(parentHash)) continue;
+        const parentRaw = await storage.getProtocolObject(commitScope, parentHash, null);
+        if (parentRaw && typeof parentRaw === "object") {
+          const parentCommit = parentRaw as BlindCommit;
+          lookupMap.set(parentCommit.commitHash, parentCommit);
         }
+      }
 
-        const declaredParents = Array.isArray(commit?.parentHashes) ? commit.parentHashes : [];
-        for (const parentHash of declaredParents) {
-          if (typeof parentHash !== "string" || !parentHash || lookupMap.has(parentHash)) continue;
-          const parentRaw = await storage.getProtocolObject(commitScope, parentHash, null);
-          if (parentRaw && typeof parentRaw === "object") {
-            const parentCommit = parentRaw as BlindCommit;
-            lookupMap.set(parentCommit.commitHash, parentCommit);
-          }
+      let linearChildHash: string | null = null;
+      if (policy.topologyMode === "linear" && declaredParents.length === 1) {
+        const childRaw = await storage.getProtocolObject(
+          SCOPE_DAG_CHILD,
+          `${ledgerId}:${declaredParents[0]!}`,
+          null,
+        );
+        if (typeof childRaw === "string" && childRaw) {
+          linearChildHash = childRaw;
         }
+      }
 
-        let linearChildHash: string | null = null;
-        if (policy.topologyMode === "linear" && declaredParents.length === 1) {
-          const childRaw = await storage.getProtocolObject(
-            SCOPE_DAG_CHILD,
-            `${ledgerId}:${declaredParents[0]!}`,
-            null,
-          );
-          if (typeof childRaw === "string" && childRaw) {
-            linearChildHash = childRaw;
-          }
-        }
-
-        const validation = validateBlindCommitAgainstPolicy({
+      const validation = validateBlindCommitAgainstPolicy({
+        commit,
+        // Binary tokens and epoch envelopes were verified against their
+        // original wire bytes. Never reinterpret them as Pactium credentials.
+        policy: input.binary && policy.blindCommitment ? {
+          ...policy,
+          blindCommitment: { ...policy.blindCommitment, requireEpochBlindToken: false, requireQuorumOnEpochAdvance: false },
+        } : policy,
+        existingCommitsByHash: lookupMap,
+        existingCommitCount: dagMeta.commitCount,
+        existingChildForParent:
+          policy.topologyMode === "linear"
+            ? (parentHash) => (declaredParents[0] === parentHash ? linearChildHash : null)
+            : undefined,
+        epochAuthKey,
+      });
+      const anchors = new Set(dagMeta.compactedAnchors);
+      const initialAnchor = "sha256:" + ledgerKey;
+      if (input.binary && declaredParents.includes(initialAnchor)) anchors.add(initialAnchor);
+      const failures = validation.failures.filter((failure) =>
+        !(failure.code === "dag_missing_parent" && failure.evidenceRef !== undefined
+          && anchors.has(failure.evidenceRef)));
+      if (failures.length > 0) {
+        return {
+          ok: false,
           commit,
-          policy,
-          existingCommitsByHash: lookupMap,
-          existingCommitCount: dagMeta.commitCount,
-          existingChildForParent:
-            policy.topologyMode === "linear"
-              ? (parentHash) => (declaredParents[0] === parentHash ? linearChildHash : null)
-              : undefined,
-          epochAuthKey,
-        });
-        if (!validation.ok) {
-          return {
-            ok: false,
-            commit,
-            heads: Object.freeze([...dagMeta.heads]),
-            failures: validation.failures,
-          };
+          heads: Object.freeze([...dagMeta.heads]),
+          failures,
+        };
+      }
+
+      if (!alreadyExists) {
+        if (input.onBeforeCommit) {
+          const abortFailures = await input.onBeforeCommit();
+          if (abortFailures && abortFailures.length > 0) {
+            return {
+              ok: false,
+              commit,
+              heads: Object.freeze([...dagMeta.heads]),
+              failures: abortFailures,
+            };
+          }
         }
-
-        if (!alreadyExists) {
-          if (input.onBeforeCommit) {
-            const abortFailures = await input.onBeforeCommit();
-            if (abortFailures && abortFailures.length > 0) {
-              return {
-                ok: false,
-                commit,
-                heads: Object.freeze([...dagMeta.heads]),
-                failures: abortFailures,
-              };
-            }
-          }
-          await storage.putProtocolObject(commitScope, commit.commitHash, commit);
-          const parentSet = new Set(commit.parentHashes);
-          const nextHeads = dagMeta.heads.filter((h) => !parentSet.has(h));
-          if (!nextHeads.includes(commit.commitHash)) {
-            nextHeads.push(commit.commitHash);
-          }
-          nextHeads.sort(compareUtf16);
-          const updatedMeta: PersistedDagMeta = {
-            commitCount: dagMeta.commitCount + 1,
-            heads: nextHeads,
-            compactedAnchors: [...(dagMeta.compactedAnchors ?? [])],
-            initialized: true,
-          };
-          await storage.putProtocolObject(SCOPE_DAG_META, ledgerId, updatedMeta);
-          if (policy.topologyMode === "linear" && commit.parentHashes.length === 1) {
-            await storage.putProtocolObject(
-              SCOPE_DAG_CHILD,
-              `${ledgerId}:${commit.parentHashes[0]!}`,
-              commit.commitHash,
-            );
-          }
-
-          const appendResult = await appendLedgerFact(
-            {
-              factType: "blind.commit",
-              ledgerId,
-              commitHash: commit.commitHash,
-              payloadCid: commit.payloadCid,
-              epoch: commit.epoch,
-              seq: commit.seq,
-              stateRoot: commit.stateRoot,
-            },
-            commit.createdAt,
+        await storage.putProtocolObject(commitScope, commit.commitHash, commit);
+        const parentSet = new Set(commit.parentHashes);
+        const nextHeads = dagMeta.heads.filter((h) => !parentSet.has(h));
+        if (!nextHeads.includes(commit.commitHash)) {
+          nextHeads.push(commit.commitHash);
+        }
+        nextHeads.sort(compareUtf16);
+        const updatedMeta: PersistedDagMeta = {
+          commitCount: dagMeta.commitCount + 1,
+          nextSeq: Math.max(dagMeta.nextSeq, commit.seq + 2),
+          firstSeq: dagMeta.commitCount === 0 ? commit.seq + 1 : Math.min(dagMeta.firstSeq, commit.seq + 1),
+          heads: nextHeads,
+          compactedAnchors: [...anchors],
+          initialized: true,
+        };
+        await storage.putProtocolObject(SCOPE_DAG_META, ledgerId, updatedMeta);
+        if (policy.topologyMode === "linear" && commit.parentHashes.length === 1) {
+          await storage.putProtocolObject(
+            SCOPE_DAG_CHILD,
+            `${ledgerId}:${commit.parentHashes[0]!}`,
+            commit.commitHash,
           );
-          const okResult: AppendResult = {
-            ok: true,
-            commit,
-            ledgerHead: appendResult.head,
-            inclusionProof: appendResult.inclusionProof,
-            heads: Object.freeze(nextHeads),
-            failures: [],
-          };
-          if (input.onAfterCommit) {
-            await input.onAfterCommit(okResult, { existed: false });
-          }
-          return okResult;
         }
 
-        const currentHead = await readLedgerHead();
-        const existingResult: AppendResult = {
+        const appendResult = await appendLedgerFact(
+          {
+            factType: "blind.commit",
+            ledgerId,
+            commitHash: commit.commitHash,
+            payloadCid: commit.payloadCid,
+            epoch: commit.epoch,
+            seq: commit.seq,
+            stateRoot: commit.stateRoot,
+          },
+          commit.createdAt,
+        );
+        const okResult: AppendResult = {
           ok: true,
           commit,
-          ledgerHead: currentHead,
-          heads: Object.freeze([...dagMeta.heads]),
+          ledgerHead: appendResult.head,
+          inclusionProof: appendResult.inclusionProof,
+          heads: Object.freeze(nextHeads),
           failures: [],
         };
         if (input.onAfterCommit) {
-          await input.onAfterCommit(existingResult, { existed: true });
+          await input.onAfterCommit(okResult, { existed: false });
         }
-        return existingResult;
-      });
+        return okResult;
+      }
+
+      const currentHead = ledgerHead(await readLedgerMetadata());
+      const existingResult: AppendResult = {
+        ok: true,
+        commit,
+        ledgerHead: currentHead,
+        heads: Object.freeze([...dagMeta.heads]),
+        failures: [],
+      };
+      if (input.onAfterCommit) {
+        await input.onAfterCommit(existingResult, { existed: true });
+      }
+      return existingResult;
     },
 
     async getDagCommit(ledgerId: string, commitHash: string): Promise<BlindCommit | null> {
@@ -1269,155 +1327,86 @@ export function createBlindRoomPactiumTracker(options: {
       });
     },
 
-    async commitSnapshot(input: {
-      proof: SnapshotProof;
-      deltas?: readonly SnapshotDeltaEntry[];
-      expectedPrevStateRoot?: string;
-      now?: string;
-    }) {
-      return runInLane(async () => {
-        const verification = verifySnapshotProof(input.proof, policy, {
-          expectedPrevStateRoot: input.expectedPrevStateRoot,
-          deltas: input.deltas,
-          now: input.now,
-        });
-        if (!verification.ok) {
+    async checkSnapshot(input) {
+      if (input.proof.checkpoint.ledgerId !== ledgerKey) throw new Error("snapshot room id mismatch");
+      const verification = verifySnapshotProof(input.proof, policy, {
+        expectedPrevStateRoot: input.expectedPrevStateRoot,
+        deltas: input.deltas,
+        now: input.now,
+      });
+      if (!verification.ok) {
+        return {
+          ok: false,
+          prunedCommitHashes: [] as string[],
+          failures: verification.failures,
+        };
+      }
+
+      if (policy.snapshotPolicy.requireConsistencyProof) {
+        const liveHead = ledgerHead(await readLedgerMetadata());
+        const claimedNext = input.proof.nextLedgerHead;
+        let ledgerAnchored = false;
+        if (claimedNext && Number.isSafeInteger(claimedNext.size) && claimedNext.size >= 0) {
+          if (claimedNext.size === liveHead.size) {
+            ledgerAnchored = claimedNext.rootHash === liveHead.rootHash;
+          } else if (claimedNext.size === 0) {
+            ledgerAnchored = claimedNext.rootHash === emptyTreeHash();
+          } else if (claimedNext.size < liveHead.size) {
+            const liveConsistency = await createSubtreeConsistencyProof({
+              firstSize: claimedNext.size,
+              secondSize: liveHead.size,
+              expectedSecondRootHash: liveHead.rootHash,
+              getSubtreeHash,
+            });
+            ledgerAnchored = verifyLedgerConsistencyProof({
+              oldHead: claimedNext,
+              newHead: liveHead,
+              proof: liveConsistency,
+            });
+          }
+        }
+        if (!ledgerAnchored) {
           return {
             ok: false,
             prunedCommitHashes: [] as string[],
-            failures: verification.failures,
+            failures: [
+              createVerificationFailure({
+                layer: "snapshot",
+                code: "snapshot_ledger_head_mismatch",
+                message: `SnapshotProof.nextLedgerHead (size=${claimedNext?.size}) is not anchored in the live transparency log (size=${liveHead.size}).`,
+              }),
+            ],
           };
         }
+      }
 
-        if (policy.snapshotPolicy.requireConsistencyProof) {
-          const liveHead = await readLedgerHead();
-          const claimedNext = input.proof.nextLedgerHead;
-          let ledgerAnchored = false;
-          if (claimedNext && Number.isSafeInteger(claimedNext.size) && claimedNext.size >= 0) {
-            if (claimedNext.size === liveHead.size) {
-              ledgerAnchored = claimedNext.rootHash === liveHead.rootHash;
-            } else if (claimedNext.size === 0) {
-              ledgerAnchored = claimedNext.rootHash === emptyTreeHash();
-            } else if (claimedNext.size < liveHead.size) {
-              const liveConsistency = await createSubtreeConsistencyProof({
-                firstSize: claimedNext.size,
-                secondSize: liveHead.size,
-                expectedSecondRootHash: liveHead.rootHash,
-                getSubtreeHash,
-              });
-              ledgerAnchored = verifyLedgerConsistencyProof({
-                oldHead: claimedNext,
-                newHead: liveHead,
-                proof: liveConsistency,
-              });
-            }
-          }
-          if (!ledgerAnchored) {
-            return {
-              ok: false,
-              prunedCommitHashes: [] as string[],
-              failures: [
-                createVerificationFailure({
-                  layer: "snapshot",
-                  code: "snapshot_ledger_head_mismatch",
-                  message: `SnapshotProof.nextLedgerHead (size=${claimedNext?.size}) is not anchored in the live transparency log (size=${liveHead.size}).`,
-                }),
-              ],
-            };
-          }
+      const cp = input.proof.checkpoint;
+      let prunedCommitHashes: readonly string[] = [];
+
+      if (policy.snapshotPolicy.pruneIntermediateDeltas && storage.deleteProtocolObject) {
+        const dagMeta = await loadDagMeta(cp.ledgerId);
+        const commitsMap = await loadDagCommitsMap(cp.ledgerId);
+        const plan = planDagCausalCompaction({
+          commits: [...commitsMap.values()],
+          topologyMode: policy.topologyMode,
+          fromSeq: cp.fromSeq,
+          toSeq: cp.toSeq,
+          parentHeadHashes: cp.parentHeadHashes,
+          deltas: input.deltas,
+          priorCompactedAnchors: dagMeta.compactedAnchors,
+        });
+        if (!plan.ok) {
+          return {
+            ok: false,
+            prunedCommitHashes: [],
+            failures: plan.failures,
+          };
         }
+        prunedCommitHashes = plan.prunedCommitHashes;
+      }
 
-        const cp = input.proof.checkpoint;
-        let prunedCommitHashes: readonly string[] = [];
-        let compactionPlan: ReturnType<typeof planDagCausalCompaction> | null = null;
-
-        if (policy.snapshotPolicy.pruneIntermediateDeltas && storage.deleteProtocolObject) {
-          const dagMeta = await loadDagMeta(cp.ledgerId);
-          const commitsMap = await loadDagCommitsMap(cp.ledgerId);
-          const plan = planDagCausalCompaction({
-            commits: [...commitsMap.values()],
-            topologyMode: policy.topologyMode,
-            fromSeq: cp.fromSeq,
-            toSeq: cp.toSeq,
-            parentHeadHashes: cp.parentHeadHashes,
-            deltas: input.deltas,
-            priorCompactedAnchors: dagMeta.compactedAnchors,
-          });
-          if (!plan.ok) {
-            return {
-              ok: false,
-              prunedCommitHashes: [],
-              failures: plan.failures,
-            };
-          }
-          prunedCommitHashes = plan.prunedCommitHashes;
-          compactionPlan = plan;
-        }
-
-        // Persist the new snapshot BEFORE pruning commits, atomically when
-        // backed by Durable Object SqlStorage `transactionSync`.
-        if (isSyncTransactionalStorage(storage)) {
-          storage.runTransactionSync(() => {
-            storage.putProtocolObjectSync(SCOPE_SNAPSHOT, `${cp.ledgerId}:latest`, input.proof);
-            storage.putProtocolObjectSync(SCOPE_SNAPSHOT, `${cp.ledgerId}:${cp.transitionHash}`, input.proof);
-            if (compactionPlan && prunedCommitHashes.length > 0) {
-              for (const commitHash of prunedCommitHashes) {
-                storage.deleteProtocolObjectSync(`${SCOPE_DAG_COMMIT}:${cp.ledgerId}`, commitHash);
-                if (policy.topologyMode === "linear") {
-                  storage.deleteProtocolObjectSync(SCOPE_DAG_CHILD, `${cp.ledgerId}:${commitHash}`);
-                }
-              }
-              storage.putProtocolObjectSync(SCOPE_DAG_COMPACTION, cp.ledgerId, {
-                latestTransitionHash: cp.transitionHash,
-                snapshotCid: cp.snapshotCid,
-                compactedToSeq: cp.toSeq,
-                compactedAnchors: [...compactionPlan.compactedAnchors],
-              });
-              storage.putProtocolObjectSync(SCOPE_DAG_META, cp.ledgerId, {
-                commitCount: compactionPlan.remainingCommitCount,
-                heads: [...compactionPlan.heads],
-                compactedAnchors: [...compactionPlan.compactedAnchors],
-                initialized: true,
-              });
-            }
-          });
-        } else {
-          await storage.putProtocolObject(SCOPE_SNAPSHOT, `${cp.ledgerId}:latest`, input.proof);
-          await storage.putProtocolObject(SCOPE_SNAPSHOT, `${cp.ledgerId}:${cp.transitionHash}`, input.proof);
-          if (compactionPlan && prunedCommitHashes.length > 0 && storage.deleteProtocolObject) {
-            for (const commitHash of prunedCommitHashes) {
-              await storage.deleteProtocolObject(`${SCOPE_DAG_COMMIT}:${cp.ledgerId}`, commitHash);
-              if (policy.topologyMode === "linear") {
-                await storage.deleteProtocolObject(SCOPE_DAG_CHILD, `${cp.ledgerId}:${commitHash}`);
-              }
-            }
-            await storage.putProtocolObject(SCOPE_DAG_COMPACTION, cp.ledgerId, {
-              latestTransitionHash: cp.transitionHash,
-              snapshotCid: cp.snapshotCid,
-              compactedToSeq: cp.toSeq,
-              compactedAnchors: [...compactionPlan.compactedAnchors],
-            });
-            await storage.putProtocolObject(SCOPE_DAG_META, cp.ledgerId, {
-              commitCount: compactionPlan.remainingCommitCount,
-              heads: [...compactionPlan.heads],
-              compactedAnchors: [...compactionPlan.compactedAnchors],
-              initialized: true,
-            });
-          }
-        }
-
-        return {
-          ok: true,
-          prunedCommitHashes,
-          failures: [] as PactiumVerificationFailure[],
-        };
-      });
+      return { ok: true, prunedCommitHashes, failures: [] };
     },
 
-    async getLatestSnapshot(ledgerId: string): Promise<SnapshotProof | null> {
-      await storage.initialize();
-      const raw = await storage.getProtocolObject(SCOPE_SNAPSHOT, `${ledgerId}:latest`, null);
-      return raw ? (raw as SnapshotProof) : null;
-    },
   };
 }

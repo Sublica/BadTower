@@ -225,7 +225,9 @@ export default {
         if (!isRoomUpgrade(request)) return emptyNoStore(400);
         const seen = await admission(env).verifyBearer(authHeader, { enforceExpiry: true });
         if (seen.kind === "bad") return authFailure(clientIp);
-        const res = await env.BLIND_ROOM.getByName(roomIdHex).fetch(request);
+        const upgrade = new Request(request);
+        upgrade.headers.set("X-BadTower-Room-Caller", toHex(seen.mailboxId));
+        const res = await env.BLIND_ROOM.getByName(roomIdHex).fetch(upgrade);
         return res.status === 101 ? res : emptyNoStore(res.status);
       }
       const stub = env.BLIND_ROOM.getByName(roomIdHex);

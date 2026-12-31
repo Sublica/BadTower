@@ -162,6 +162,20 @@ function buildWrappedSnapshotEnvelope(
 }
 
 describe("cordinary.room.v1 BlindRoom Durable Object", () => {
+  it("binds a HELLO-created room to the authenticated mailbox across HTTP configuration", async () => {
+    const roomId = new Uint8Array(randomBytes(32));
+    const owner = invite(randomBytes(16));
+    const client = await connectRoom(roomId, owner, 0, new Uint8Array(32), new Uint8Array(32).fill(1));
+    expect(client.first).toMatchObject({ type: "frame", data: { kind: "room_ready" } });
+    const configure = (token: string) => SELF.fetch(`https://station.test/v1/rooms/${bytesToHex(roomId)}/config`, {
+      method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ epoch: 0 }),
+    });
+    expect((await configure(invite(randomBytes(16)))).status).toBe(403);
+    expect((await configure(owner)).status).toBe(200);
+    client.ws.close();
+  });
+
   it("runs a 3-party blind room with blind-token gating, Hash-DAG sync, 2-of-3 quorum snapshot, and 0% plaintext leakage", async () => {
     const roomId = new Uint8Array(randomBytes(32));
     const roomIdHex = bytesToHex(roomId);
